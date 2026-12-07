@@ -1,0 +1,18 @@
+transport = "http"
+listen = "127.0.0.1:8765"
+respect_gitignore = true
+exclude = []
+max_file_bytes = 1048576
+max_response_bytes = 262144
+max_search_results = 100
+max_concurrent = 4
+timeout_seconds = 15
+audit = true
+audit_path = "audit.jsonl"
+
+[projects]
+
+# [projects.example]
+# root = "/absolute/canonical/path/to/project"
+# description = "Source and experiment results"
+# exclude = ["internal/private/**", "*.local.toml"]

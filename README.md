@@ -18,7 +18,9 @@ uplink serve
 
 The default configuration is `$XDG_CONFIG_HOME/uplink/config.toml` when that variable is an absolute path, or `~/.config/uplink/config.toml` otherwise. Use `uplink --config /path/to/config.toml COMMAND` to select a different file. See [the example configuration](examples/config.toml) for all settings.
 
-`init` starts with zero projects. Use `uplink project remove ALIAS` to revoke local registration. Restart running Uplink processes after changing the configuration or project list. Stop the old process immediately when you need to revoke access. Use `uplink version` to identify the binary.
+`init` starts with zero projects. Use `uplink project remove ALIAS` to revoke registration. Running HTTP and stdio servers check the file once per second. A valid update takes effect without restarting. At publication, removals, root changes, and exclusion changes cancel affected requests. Invalid updates leave the last valid configuration in effect and report the reason on stderr. Use `uplink doctor` to check the saved configuration. Changing `transport`, `listen`, or `audit_path` requires a restart. Use `uplink version` to identify the binary.
+
+Keep the configuration file owned by the server user with mode `0600` or `0400`. Save manual edits by atomically replacing the file, as the project commands do. Register a specific project directory. Broad roots such as your home directory are rejected.
 
 The HTTP endpoint is `http://127.0.0.1:8765/mcp`. Keep it on loopback. A local MCP client can also launch:
 
@@ -82,7 +84,7 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.uplink.server
 launchctl print "gui/$(id -u)/com.uplink.server"
 ```
 
-Restart after changing configuration with `launchctl kickstart -k "gui/$(id -u)/com.uplink.server"`. Unload with `launchctl bootout "gui/$(id -u)/com.uplink.server"`. This launch agent runs Uplink. Run the official tunnel client separately with the runtime key provisioned through your local secret store.
+After changing the listening address, transport, audit path, or binary, restart with `launchctl kickstart -k "gui/$(id -u)/com.uplink.server"`. Unload with `launchctl bootout "gui/$(id -u)/com.uplink.server"`. This launch agent runs Uplink. Run the official tunnel client separately with the runtime key provisioned through your local secret store.
 
 ## Development
 

@@ -188,6 +188,12 @@ func projectCommand(name string, args []string, out io.Writer) error {
 }
 
 func doctor(name string, out io.Writer) error {
+	path, err := localPath(name)
+	if err != nil {
+		return err
+	}
+
+	name = path
 	c, err := loadConfig(name)
 	if err != nil {
 		return err
@@ -203,8 +209,8 @@ func doctor(name string, out io.Writer) error {
 		fmt.Fprintf(out, "MCP endpoint http://%s/mcp\n", c.Listen)
 	}
 
-	if s.rg != "" {
-		fmt.Fprintf(out, "ripgrep %s · native scanner for small files and regex\n", s.rg)
+	if s.current.rg != "" {
+		fmt.Fprintf(out, "ripgrep %s · native scanner for small files and regex\n", s.current.rg)
 	} else {
 		fmt.Fprintln(out, "Native Go search")
 	}
@@ -229,7 +235,12 @@ func serveCommand(ctx context.Context, name string, args []string, diagnostics i
 		return errors.New("unexpected serve arguments")
 	}
 
-	c, err := loadConfig(name)
+	name, err := localPath(name)
+	if err != nil {
+		return err
+	}
+
+	c, err := loadCanonicalConfig(name)
 	if err != nil {
 		return err
 	}
@@ -246,6 +257,17 @@ func serveCommand(ctx context.Context, name string, args []string, diagnostics i
 		return err
 	}
 	defer s.close()
+	s.diagnostics = diagnostics
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watch(watchCtx, *transport)
+	}()
+	defer func() {
+		stopWatch()
+		<-watchDone
+	}()
 	if c.Transport == "stdio" {
 		err := s.server().Run(ctx, &mcp.StdioTransport{})
 		if errors.Is(err, context.Canceled) {
@@ -259,7 +281,9 @@ func serveCommand(ctx context.Context, name string, args []string, diagnostics i
 }
 
 func serveHTTP(ctx context.Context, s *service, diagnostics io.Writer) error {
-	c := s.config
+	s.mu.Lock()
+	c := s.current.config
+	s.mu.Unlock()
 	address := c.Listen
 	host, port, _ := net.SplitHostPort(address)
 	if host == "localhost" {
@@ -274,7 +298,7 @@ func serveHTTP(ctx context.Context, s *service, diagnostics io.Writer) error {
 	timeout := time.Duration(c.TimeoutSeconds) * time.Second
 	server := &http.Server{
 		Handler: s.httpHandler(address), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
-		WriteTimeout: timeout + 5*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+		WriteTimeout: 125 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	done := make(chan struct{})

@@ -9,6 +9,7 @@ max_concurrent = 4
 timeout_seconds = 15
 audit = true
 audit_path = "audit.jsonl"
+audit_max_bytes = 4194304
 
 [projects]
 

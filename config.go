@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -35,6 +38,7 @@ type config struct {
 	MaxConcurrent    int                      `toml:"max_concurrent"`
 	TimeoutSeconds   int                      `toml:"timeout_seconds"`
 	Audit            bool                     `toml:"audit"`
+	AuditMaxBytes    int64                    `toml:"audit_max_bytes"`
 	AuditPath        string                   `toml:"audit_path"`
 	Projects         map[string]projectConfig `toml:"projects"`
 }
@@ -44,27 +48,56 @@ func defaults() config {
 		Transport: "http", Listen: "127.0.0.1:8765", RespectGitignore: true,
 		MaxFileBytes: 1 << 20, MaxResponseBytes: 256 << 10, MaxSearchResults: 100,
 		MaxConcurrent: 4, TimeoutSeconds: 15, Audit: true,
-		AuditPath: "audit.jsonl", Projects: map[string]projectConfig{},
+		AuditMaxBytes: 4 << 20, AuditPath: "audit.jsonl", Projects: map[string]projectConfig{},
 	}
 }
 
 func loadConfig(name string) (config, error) {
+	path, err := localPath(name)
+	if err != nil {
+		return defaults(), fmt.Errorf("locate configuration: %w", err)
+	}
+
+	return loadCanonicalConfig(path)
+}
+
+func loadCanonicalConfig(path string) (config, error) {
 	c := defaults()
-	file, err := os.Open(name)
+	dir, err := trustedParent(path)
 	if err != nil {
 		return c, err
 	}
+	defer dir.Close()
+	file, info, err := openBelow(dir, filepath.Base(path), false)
+	if err != nil {
+		return c, fmt.Errorf("open configuration as a regular file without links: %w", err)
+	}
 	defer file.Close()
-	if err := toml.NewDecoder(io.LimitReader(file, maxConfigBytes+1)).DisallowUnknownFields().Decode(&c); err != nil {
+	if !validConfigFile(info) || info.Size() > maxConfigBytes {
+		return c, errors.New("configuration must be a regular file owned by the current user, mode 0600 or 0400, and at most 1 MiB")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	if err != nil {
 		return c, err
 	}
 
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfigBytes {
-		return c, errors.New("configuration must be a regular file of at most 1 MiB")
+	after, err := file.Stat()
+	if err != nil || !validConfigFile(after) || int64(len(data)) != info.Size() || len(data) > maxConfigBytes ||
+		!info.ModTime().Equal(after.ModTime()) || configChangeTime(info) != configChangeTime(after) || after.Size() != info.Size() {
+
+		return c, errors.New("configuration changed while being read")
+	}
+
+	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&c); err != nil {
+		return c, fmt.Errorf("invalid TOML configuration: %w", err)
 	}
 
 	return c, c.validate()
+}
+
+func validConfigFile(info fs.FileInfo) bool {
+	return privateFile(info) && (info.Mode().Perm() == 0o600 || info.Mode().Perm() == 0o400)
 }
 
 var aliasPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
@@ -90,7 +123,11 @@ func (c config) validate() error {
 		return errors.New("invalid file, response, search, concurrency or timeout limit")
 	}
 
-	if c.Audit && c.AuditPath == "" {
+	if c.AuditMaxBytes < 4096 || c.AuditMaxBytes > 256<<20 {
+		return errors.New("audit_max_bytes must be between 4096 and 268435456")
+	}
+
+	if strings.TrimSpace(c.AuditPath) == "" {
 		return errors.New("audit_path is required when auditing is enabled")
 	}
 
@@ -107,6 +144,10 @@ func (c config) validate() error {
 			filepath.Clean(project.Root) != project.Root || project.Root == "/" || len(project.Description) > 512 {
 
 			return fmt.Errorf("invalid project configuration for %q", alias)
+		}
+
+		if err := validateProjectRoot(project.Root); err != nil {
+			return fmt.Errorf("project %q: %w", alias, err)
 		}
 
 		if err := validateGlobs(project.Exclude); err != nil {
@@ -136,12 +177,29 @@ func writeConfig(name string, c config, create bool) error {
 		return err
 	}
 
-	file, err := os.CreateTemp(filepath.Dir(name), ".uplink-*")
+	name, err := localPath(name)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+
+	parent, err := trustedParent(name)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	dir := int(parent.Fd())
+	temp := ".uplink-" + rand.Text()
+	fd, err := unix.Openat(dir, temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer unix.Unlinkat(dir, temp, 0)
+	file := os.NewFile(uintptr(fd), temp)
 	writeErr := toml.NewEncoder(file).Encode(c)
+	if writeErr == nil {
+		writeErr = file.Chmod(0o600)
+	}
+
 	if writeErr == nil {
 		writeErr = file.Sync()
 	}
@@ -151,24 +209,29 @@ func writeConfig(name string, c config, create bool) error {
 	}
 
 	if create {
-		return os.Link(file.Name(), name)
+		return renameNew(dir, temp, filepath.Base(name))
 	}
 
-	return os.Rename(file.Name(), name)
+	return unix.Renameat(dir, temp, dir, filepath.Base(name))
 }
 
 func lockConfig(name string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
-		return nil, err
-	}
-
-	fd, err := unix.Open(name+".lock", unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0o600)
+	name, err := localPath(name)
 	if err != nil {
 		return nil, err
 	}
 
-	file := os.NewFile(uintptr(fd), name+".lock")
-	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+	parent, err := trustedParent(name)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	file, _, err := openPrivateFileAt(int(parent.Fd()), filepath.Base(name)+".lock", unix.O_CREAT|unix.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
 		_ = file.Close()
 		return nil, err
 	}

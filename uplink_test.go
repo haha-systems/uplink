@@ -315,7 +315,7 @@ func TestGitInspection(t *testing.T) {
 	gitCommand(t, root, "config", "diff.attack.textconv", "touch "+marker)
 	gitCommand(t, root, "config", "core.fsmonitor", "touch "+marker)
 	s := startTestService(t, c, name)
-	if _, err := s.gitStatus(t.Context(), pathArgs{projectArgs: projectArgs{Project: "alpha"}}); err != nil {
+	if _, err := s.current.gitStatus(t.Context(), pathArgs{projectArgs: projectArgs{Project: "alpha"}}); err != nil {
 		t.Fatalf("git status before MCP: %+v", err)
 	}
 
@@ -378,12 +378,13 @@ func TestLimitsCancellationAndConcurrency(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := s.search(ctx, searchArgs{Query: "needle"}); err == nil {
+	if _, err := s.current.search(ctx, searchArgs{Query: "needle"}); err == nil {
 		t.Fatal("cancelled search succeeded")
 	}
 
-	for range c.MaxConcurrent {
-		s.slots <- struct{}{}
+	calls := make([]*activeCall, c.MaxConcurrent)
+	for i := range calls {
+		calls[i], _ = s.begin(t.Context(), "")
 	}
 
 	got, failed = call(t, client, "list_projects", nil)
@@ -391,8 +392,8 @@ func TestLimitsCancellationAndConcurrency(t *testing.T) {
 		t.Fatal(got)
 	}
 
-	for range c.MaxConcurrent {
-		<-s.slots
+	for _, active := range calls {
+		s.finish(active, "test", requestMeta{}, "ok", time.Now())
 	}
 
 	var wg sync.WaitGroup
@@ -442,6 +443,20 @@ func TestCLIAndStdio(t *testing.T) {
 	if err != nil || len(c.Projects) != 0 {
 		t.Fatalf("project removal failed: %v", err)
 	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, failed := call(t, client, "read_file", map[string]any{"project": "repo", "path": "README.md"})
+		if failed && got == "unknown project alias" {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("live stdio process did not revoke project: %s", got)
+		}
+
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func TestStdioProcess(t *testing.T) {
@@ -482,7 +497,7 @@ func TestBoundaryDuringSymlinkReplacement(t *testing.T) {
 		}
 	})
 	for {
-		data, _, err := readText(t.Context(), s.projects["alpha"].root, "switch/sample.txt", 64)
+		data, _, err := readText(t.Context(), s.current.projects["alpha"].root, "switch/sample.txt", 64)
 		if err == nil && string(data) != "inside" {
 			t.Errorf("read outside root: %q", data)
 		}

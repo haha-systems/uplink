@@ -5,135 +5,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"log/slog"
 	"maps"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/sys/unix"
 )
 
 const version = "0.1.0"
 
 var errPageFull = errors.New("page full")
 
-type service struct {
-	config    config
-	projects  map[string]*project
-	slots     chan struct{}
-	audit     *slog.Logger
-	auditFile *os.File
-	rg        string
-}
-
-func newService(c config, configPath string) (*service, error) {
-	s := &service{
-		config: c, projects: map[string]*project{}, slots: make(chan struct{}, c.MaxConcurrent),
-		rg: ripgrepPath(), audit: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-	}
-	ready := false
-	defer func() {
-		if !ready {
-			s.close()
-		}
-	}()
-	privatePaths := []string{configPath, configPath + ".lock"}
-	if c.Audit {
-		privatePaths = append(privatePaths, auditFilename(c, configPath))
-	}
-
-	for alias, spec := range c.Projects {
-		root, err := openProjectRoot(spec.Root)
-		if err != nil {
-			return nil, fmt.Errorf("open project %q: %w", alias, err)
-		}
-
-		exclude := slices.Concat(c.Exclude, spec.Exclude, []string{".uplink-*"})
-		for _, local := range privatePaths {
-			abs, err := filepath.Abs(local)
-			if err != nil {
-				_ = root.Close()
-				return nil, err
-			}
-
-			if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-				abs = filepath.Join(parent, filepath.Base(abs))
-			}
-
-			rel, err := filepath.Rel(spec.Root, abs)
-			if err == nil && validPath(rel) && rel != "." {
-				exclude = append(exclude, globLiteral(rel))
-			}
-		}
-
-		for i := range exclude {
-			exclude[i] = normalized(exclude[i])
-		}
-
-		s.projects[alias] = &project{name: alias, description: spec.Description, root: root, exclude: exclude}
-	}
-
-	if c.Audit {
-		file, err := openAudit(auditFilename(c, configPath))
-		if err != nil {
-			return nil, err
-		}
-
-		s.auditFile = file
-		s.audit = slog.New(slog.NewJSONHandler(file, nil))
-	}
-
-	ready = true
-	return s, nil
-}
-
 func globLiteral(name string) string {
 	return strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]",
 		"{", "\\{", "}", "\\}").Replace(name)
 }
 
-func openAudit(name string) (*os.File, error) {
-	fd, err := unix.Open(name, unix.O_WRONLY|unix.O_APPEND|unix.O_CREAT|unix.O_CLOEXEC|
-		unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
-	if err != nil {
-		return nil, err
-	}
-
-	file := os.NewFile(uintptr(fd), name)
-	info, err := file.Stat()
-	if err == nil {
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0 &&
-			ok && stat.Nlink == 1 && int(stat.Uid) == os.Geteuid() {
-
-			return file, nil
-		}
-	}
-
-	_ = file.Close()
-	return nil, errors.New("audit log must be a private, user-owned regular file")
-}
-
-func (s *service) close() {
-	for _, p := range s.projects {
-		_ = p.root.Close()
-	}
-
-	if s.auditFile != nil {
-		_ = s.auditFile.Close()
-	}
-}
-
-func (s *service) project(alias string) (*project, error) {
+func (s *snapshot) project(alias string) (*project, error) {
 	p := s.projects[alias]
 	if p == nil {
 		return nil, requestError("unknown project alias")
@@ -142,7 +34,7 @@ func (s *service) project(alias string) (*project, error) {
 	return p, nil
 }
 
-func (s *service) selectProjects(alias string) ([]*project, error) {
+func (s *snapshot) selectProjects(alias string) ([]*project, error) {
 	if alias != "" {
 		p, err := s.project(alias)
 		return []*project{p}, err
@@ -173,7 +65,7 @@ type page struct {
 	remaining int
 }
 
-func (s *service) page(offset, limit int, metadata any) *page {
+func (s *snapshot) page(offset, limit int, metadata any) *page {
 	if limit <= 0 || limit > s.config.MaxSearchResults {
 		limit = s.config.MaxSearchResults
 	}
@@ -235,44 +127,34 @@ type requestMeta struct {
 }
 
 func register[In any](s *service, server *mcp.Server, name, description string,
-	meta func(In) requestMeta, run func(context.Context, In) (result, error),
+	meta func(In) requestMeta, run func(*snapshot, context.Context, In) (result, error),
 ) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: name, Description: description,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: new(false)},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (reply *mcp.CallToolResult, _ any, _ error) {
 		start := time.Now()
 		request := meta(in)
+		call, ok := s.begin(ctx, request.alias)
+		if !ok {
+			if err := s.record(name, request, "busy", start); err != nil {
+				return toolError("audit logging failed", nil), nil, nil
+			}
+
+			return toolError("server busy", nil), nil, nil
+		}
+
 		outcome := "rejected"
 		defer func() {
-			alias, namePath := s.auditFields(request)
-			s.audit.Info("tool call", "tool", name, "project", alias, "path", namePath,
-				"outcome", outcome, "duration_ms", time.Since(start).Milliseconds())
+			if failure := s.finish(call, name, request, outcome, start); failure != "" {
+				reply = toolError(failure, nil)
+			}
 		}()
-		ctx, cancel := context.WithTimeout(ctx, time.Duration(s.config.TimeoutSeconds)*time.Second)
-		defer cancel()
 		if request.offset < 0 || request.offset > 1_000_000 {
 			return toolError("offset out of range", nil), nil, nil
 		}
 
-		select {
-		case s.slots <- struct{}{}:
-			defer func() { <-s.slots }()
-		case <-ctx.Done():
-			outcome = "cancelled"
-			return toolError("request cancelled or timed out", nil), nil, nil
-
-		default:
-			outcome = "busy"
-			return toolError("server busy", nil), nil, nil
-		}
-
-		out, err := run(ctx, in)
-		if ctx.Err() != nil {
-			outcome = "cancelled"
-			return toolError("request cancelled or timed out", nil), nil, nil
-		}
-
+		out, err := run(call.snapshot, call.ctx, in)
 		if err != nil {
 			outcome = "error"
 			return toolError("request failed", err), nil, nil
@@ -284,12 +166,12 @@ func register[In any](s *service, server *mcp.Server, name, description string,
 			return toolError("response encoding failed", nil), nil, nil
 		}
 
-		reply := &mcp.CallToolResult{
+		reply = &mcp.CallToolResult{
 			StructuredContent: json.RawMessage(raw),
 			Content:           []mcp.Content{&mcp.TextContent{Text: string(raw)}},
 		}
 		wire, err := json.Marshal(reply)
-		if err != nil || len(wire)+128 > s.config.MaxResponseBytes {
+		if err != nil || len(wire)+128 > call.snapshot.config.MaxResponseBytes {
 			outcome = "truncated"
 			return toolError("response metadata exceeds the byte budget", nil), nil, nil
 		}
@@ -303,7 +185,7 @@ func register[In any](s *service, server *mcp.Server, name, description string,
 	})
 }
 
-func (s *service) auditFields(request requestMeta) (string, string) {
+func (s *snapshot) auditFields(request requestMeta) (string, string) {
 	alias := request.alias
 	p := s.projects[alias]
 	if p == nil && alias != "" {
@@ -335,7 +217,7 @@ func (s *service) httpHandler(address string) http.Handler {
 	server := s.server()
 	mcpHTTP := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	gate := make(chan struct{}, s.config.MaxConcurrent*2)
+	gate := make(chan struct{}, 64)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/mcp" {
 			http.NotFound(w, r)

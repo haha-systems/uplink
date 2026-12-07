@@ -236,7 +236,7 @@ type statusRow struct {
 	Unstaged string `json:"unstaged,omitempty"`
 }
 
-func (s *service) status(g *gitView, scope string, visit func(statusRow) bool) error {
+func (s *snapshot) status(g *gitView, scope string, visit func(statusRow) bool) error {
 	head, err := g.tree(g.head)
 	if err != nil {
 		return err
@@ -287,7 +287,7 @@ func (s *service) status(g *gitView, scope string, visit func(statusRow) bool) e
 	})
 }
 
-func (s *service) gitProject(in pathArgs) (*project, error) {
+func (s *snapshot) gitProject(in pathArgs) (*project, error) {
 	p, err := s.project(in.Project)
 	if err != nil {
 		return nil, err
@@ -300,7 +300,7 @@ func (s *service) gitProject(in pathArgs) (*project, error) {
 	return p, nil
 }
 
-func (s *service) gitStatus(ctx context.Context, in pathArgs) (result, error) {
+func (s *snapshot) gitStatus(ctx context.Context, in pathArgs) (result, error) {
 	p, err := s.gitProject(in)
 	if err != nil {
 		return result{}, err
@@ -397,7 +397,7 @@ func (g *gitView) blob(item gitItem, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func (s *service) gitDiff(ctx context.Context, in diffArgs) (result, error) {
+func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 	p, err := s.gitProject(in.pathArgs)
 	if err != nil {
 		return result{}, err
@@ -452,7 +452,7 @@ func (s *service) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 	return page.finish(ctx.Err())
 }
 
-func (s *service) diffFile(g *gitView, page *page, name, kind string, old, next gitItem, staged bool) bool {
+func (s *snapshot) diffFile(g *gitView, page *page, name, kind string, old, next gitItem, staged bool) bool {
 	row := diffRow{Path: name, Change: kind}
 	if kind == "unavailable" || kind == "conflict" {
 		return page.add(row)
@@ -531,7 +531,7 @@ func diffLines(ctx context.Context, page *page, row diffRow, before, after strin
 	return added || page.add(row)
 }
 
-func (s *service) gitLog(ctx context.Context, in pathArgs) (result, error) {
+func (s *snapshot) gitLog(ctx context.Context, in pathArgs) (result, error) {
 	p, err := s.gitProject(in)
 	if err != nil {
 		return result{}, err
@@ -614,7 +614,7 @@ func (g *gitView) visibleCommit(commit *object.Commit, scope string) (bool, erro
 	return false, nil
 }
 
-func (s *service) projectContext(ctx context.Context, in projectArgs) (result, error) {
+func (s *snapshot) projectContext(ctx context.Context, in projectArgs) (result, error) {
 	p, err := s.project(in.Project)
 	if err != nil {
 		return result{}, err

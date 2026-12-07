@@ -207,6 +207,11 @@ func doctor(name string, out io.Writer) error {
 	fmt.Fprintf(out, "Config OK · %d authorised projects · %s\n", len(c.Projects), c.Transport)
 	if c.Transport == "http" {
 		fmt.Fprintf(out, "MCP endpoint http://%s/mcp\n", c.Listen)
+		if s.httpAuth.enabled {
+			fmt.Fprintln(out, "HTTP bearer authentication enabled")
+		} else {
+			fmt.Fprintln(out, noHTTPAuthWarning)
+		}
 	}
 
 	if s.current.rg != "" {
@@ -315,6 +320,10 @@ func serveHTTP(ctx context.Context, s *service, diagnostics io.Writer) error {
 			<-done
 		}
 	}()
+	if !s.httpAuth.enabled {
+		fmt.Fprintln(diagnostics, noHTTPAuthWarning)
+	}
+
 	fmt.Fprintf(diagnostics, "uplink is listening at http://%s/mcp\n", address)
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {

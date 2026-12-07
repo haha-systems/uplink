@@ -30,6 +30,15 @@ uplink serve --transport stdio
 
 STDOUT is reserved for MCP traffic in stdio mode.
 
+## Authenticate local HTTP
+
+Set one credential source in the Uplink process environment before starting HTTP:
+
+- `UPLINK_HTTP_TOKEN` contains a randomly generated bearer token. Use at least 32 random bytes encoded as hex or base64url.
+- `UPLINK_HTTP_TOKEN_FILE` is the absolute path to a user-owned file with mode `0600` or `0400`. Put the raw token on one line, outside all authorised project roots.
+
+Send the token in the `Authorization: Bearer …` header of every MCP HTTP request. Uplink reads the credential at startup. Restart the HTTP process to rotate the credential. `uplink doctor` reports the authentication mode and checks the selected source. Uplink warns on startup when neither variable is set and HTTP is open to local processes. Keep tokens out of TOML, command arguments, and shell history.
+
 ## Use the tools
 
 | Tool | Typical arguments |
@@ -54,25 +63,40 @@ Try “Find allocator.go and review it,” “What has Codex changed in Ruga?”
 
 1. Open [Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels). Create a tunnel and associate it with the Platform organisation and ChatGPT workspace you plan to use. Tunnel creation requires **Tunnels Read + Manage**. Running a tunnel or selecting it in ChatGPT requires **Tunnels Read + Use**. The ChatGPT workspace must permit custom MCP servers.
 2. Create a separate restricted runtime key whose principal has **Tunnels Read + Use** for the tunnel. Load it from your local secret store into the tunnel client's `CONTROL_PLANE_API_KEY` environment. Keep the key out of the Uplink configuration, repository, command history and launch agent. Use an admin key only for tunnel management when the management CLI requires it.
-3. Install the supported [official tunnel-client release](https://github.com/openai/tunnel-client/releases/latest). Run `uplink doctor` and start `uplink serve` in a separate terminal. Set `CONTROL_PLANE_TUNNEL_ID` to the tunnel ID and initialise an HTTP profile.
+3. Install the supported [official tunnel-client release](https://github.com/openai/tunnel-client/releases/latest). Prefer stdio when the tunnel client can launch Uplink on the same machine. The client starts and supervises the Uplink process without opening a local HTTP port. Set `CONTROL_PLANE_TUNNEL_ID` to the tunnel ID and give the client the absolute path to the executable.
 
    ```sh
-   tunnel-client help quickstart
    tunnel-client init \
-     --sample sample_mcp_remote_no_auth \
+     --sample sample_mcp_stdio_local \
      --profile uplink-local \
      --tunnel-id "$CONTROL_PLANE_TUNNEL_ID" \
-     --mcp-server-url http://127.0.0.1:8765/mcp
+     --mcp-command '/absolute/path/to/uplink serve --transport stdio'
    tunnel-client doctor --profile uplink-local --explain
    tunnel-client run --profile uplink-local
    ```
 
-   For the official client's stdio mode, use `--sample sample_mcp_stdio_local` and replace `--mcp-server-url ...` with `--mcp-command '/absolute/path/to/uplink serve --transport stdio'`. The tunnel client launches Uplink for that profile.
+4. Check the client’s local `/healthz`, `/readyz`, and `/ui` on the health address it reports. Keep the daemon running during plugin discovery and use. If the tunnel is missing in ChatGPT, check its workspace association and **Tunnels Read + Use** permissions.
+5. In [ChatGPT Plugins](https://chatgpt.com/plugins), select **+** → **Add custom MCP server** → **Tunnel** and select the tunnel or enter its ID. For these profiles, choose the option for a plugin without its own authentication. OpenAI authenticates the tunnel separately, and the client supplies any local HTTP credential. Create the plugin privately and test it with a harmless file read.
 
-4. Check the tunnel client's local `/healthz`, `/readyz` and `/ui` on the health address reported by the client. The standard health address is `127.0.0.1:8080`. Keep the daemon running during plugin discovery and use. If the tunnel is missing in ChatGPT, check its workspace association and **Tunnels Read + Use** permissions.
-5. Open [ChatGPT Plugins](https://chatgpt.com/plugins), select **+** → **Add custom MCP server**, choose **Tunnel**, then select the tunnel or enter its ID. For the loopback configuration above, choose the option for a server without its own authentication. Review the plugin permissions and create it privately. Enable it in a chat and ask it to list projects, then find and read a known harmless file in one of them.
+### Use authenticated HTTP behind the tunnel
 
-See the [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) and [tunnel-client onboarding](https://github.com/openai/tunnel-client/blob/master/docs/onboarding.md) for account and network diagnostics.
+Use this setup when the tunnel client needs to connect to an independently managed Uplink server. Start Uplink on loopback with one of the credential sources described above. In the tunnel client's environment, load the same token into `UPLINK_HTTP_TOKEN` from your local secret store and keep the separate OpenAI runtime key in `CONTROL_PLANE_API_KEY`.
+
+```sh
+export UPLINK_MCP_AUTHORIZATION="Bearer $UPLINK_HTTP_TOKEN"
+export MCP_EXTRA_HEADERS='Authorization: env:UPLINK_MCP_AUTHORIZATION'
+export MCP_OAUTH_DISCOVERY=disabled
+
+tunnel-client init \
+  --sample sample_mcp_remote_no_auth \
+  --profile uplink-http \
+  --tunnel-id "$CONTROL_PLANE_TUNNEL_ID" \
+  --mcp-server-url http://127.0.0.1:8765/mcp
+tunnel-client doctor --profile uplink-http --explain
+tunnel-client run --profile uplink-http
+```
+
+The client sends the static header only to the configured MCP origin. Keep connector-side OAuth disabled for this static credential setup, since connector-forwarded headers can override the static header. Bearer forwarding was verified with the official tunnel client's local dev proxy. A hosted connection requires your tunnel credentials and workspace access. [Tunnel client configuration](https://github.com/openai/tunnel-client/blob/master/docs/configuration.md) · [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 
 ## Run Uplink with launchd on macOS
 

@@ -40,12 +40,18 @@ type service struct {
 	auditPath   string
 	diagnostics io.Writer
 	auditError  string
+	httpAuth    httpAuth
 	closed      bool
 }
 
 func newService(c config, name string) (*service, error) {
+	auth, err := loadHTTPAuth(c.Transport)
+	if err != nil {
+		return nil, err
+	}
+
 	s := &service{
-		configPath: name, auditPath: auditFilename(c, name),
+		configPath: name, auditPath: auditFilename(c, name), httpAuth: auth,
 		active: make(map[*activeCall]struct{}), diagnostics: os.Stderr,
 	}
 	if err := s.apply(c); err != nil {
@@ -138,6 +144,10 @@ func (s *service) apply(c config) error {
 		auditFilename(c, s.configPath) != s.auditPath) {
 
 		return fmt.Errorf("changing transport, listen or audit_path requires restarting Uplink")
+	}
+
+	if err := s.httpAuth.checkProjects(c); err != nil {
+		return err
 	}
 
 	if err := checkAuditConfig(c, s.configPath, s.auditPath); err != nil {

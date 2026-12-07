@@ -229,6 +229,14 @@ func (s *service) httpHandler(address string) http.Handler {
 			return
 		}
 
+		if !s.httpAuth.permits(r.Header) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		r.Header.Del("Authorization")
+
 		select {
 		case gate <- struct{}{}:
 			defer func() { <-gate }()
@@ -249,6 +257,7 @@ func (s *service) httpHandler(address string) http.Handler {
 			r.Body = io.NopCloser(bytes.NewReader(payload))
 		}
 
+		r.Trailer.Del("Authorization")
 		mcpHTTP.ServeHTTP(w, r)
 	})
 }

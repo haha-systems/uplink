@@ -53,6 +53,8 @@ Send the token in the `Authorization: Bearer …` header of every MCP HTTP reque
 | `git_log` | `project`, optional `path`, `limit`. Returns commit IDs and timestamps for commits that changed visible paths relative to their first parent. |
 | `get_project_context` | `project`. Returns a README excerpt, two levels of the tree and a Git working tree summary when available. |
 
+Git diff bases are limited to commits reachable from HEAD or visible branch, tag, or remote-tracking refs. Set `allow_unreachable_git_history = true` under a specific project in local TOML if you need to compare against a dangling commit by its full object ID. `git_log` still follows HEAD. Path exclusions and resource limits apply in both modes.
+
 Use slash-separated paths relative to the alias. Use `.` for the top-level directory. Name patterns apply to the basename when they contain no slash. Other globs apply to the full relative path, and `**` can span directories. Discovery and search respect nested `.gitignore` files by default. A directly named file remains readable unless a security exclusion applies.
 
 List, find, read, search and Git results accept `offset` and `limit`. When a response includes `next_offset`, pass it back with the same arguments. Results read live state, so changes between calls can shift page boundaries. Inspect `truncated`, `notice` and per-item omission markers. A very long line can be clipped. Diff edits include their old or new line numbers. Binary, oversized and unreadable files can have a change summary without text edits.

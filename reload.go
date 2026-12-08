@@ -190,7 +190,8 @@ func affected(call *activeCall, next *snapshot) bool {
 
 		q := next.projects[alias]
 		return q == nil || old.config.Projects[alias].Root != next.config.Projects[alias].Root ||
-			!slices.Equal(p.exclude, q.exclude)
+			!slices.Equal(p.exclude, q.exclude) ||
+			(old.config.Projects[alias].AllowUnreachableGitHistory && !next.config.Projects[alias].AllowUnreachableGitHistory)
 	}
 	if call.alias != "" {
 		return changed(call.alias)

@@ -17,3 +17,6 @@ audit_max_bytes = 4194304
 # root = "/absolute/canonical/path/to/project"
 # description = "Source and experiment results"
 # exclude = ["internal/private/**", "*.local.toml"]
+
+# Opt in only when this project needs Git diff bases outside reachable history.
+# allow_unreachable_git_history = true

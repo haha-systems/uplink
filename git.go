@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"path"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -19,26 +18,31 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
 const (
-	maxGitPaths    = 100000
-	maxDiffText    = 128 << 10
-	maxHistoryScan = 10000
+	maxGitPaths           = 100000
+	maxDiffText           = 128 << 10
+	maxHistoryScan        = 10000
+	maxGitReadBytes       = 128 << 20
+	maxGitVisitedPaths    = 500000
+	maxGitMetadataEntries = 16384
 )
 
 var errGit = requestError("local Git repository unavailable or unsupported")
 
 type gitView struct {
-	p      *project
-	ctx    context.Context
-	store  *filesystem.Storage
-	root   *os.File
-	head   plumbing.Hash
-	branch string
+	p          *project
+	ctx        context.Context
+	refs       *filesystem.Storage
+	packedRefs *filesystem.Storage
+	objects    *gitObjects
+	pathsLeft  int
+	root       *os.File
+	head       plumbing.Hash
+	branch     string
 }
 
 func openGit(ctx context.Context, p *project) (*gitView, error) {
@@ -47,10 +51,18 @@ func openGit(ctx context.Context, p *project) (*gitView, error) {
 		return nil, errGit
 	}
 
-	store := filesystem.NewStorageWithOptions(gitFS{root, ctx}, cache.NewObjectLRU(4<<20),
-		filesystem.Options{LargeObjectThreshold: 4 << 20})
-	g := &gitView{p: p, ctx: ctx, root: root, store: store}
-	head, err := store.Reference(plumbing.HEAD)
+	budget, entries := int64(maxGitReadBytes), maxGitMetadataEntries
+	adapter := gitFS{root: root, ctx: ctx, remaining: &budget, directoryEntries: &entries}
+	refs := filesystem.NewStorage(adapter, cache.NewObjectLRUDefault())
+	packedAdapter := adapter
+	packedAdapter.packedRefsOnly = true
+	packedRefs := filesystem.NewStorage(packedAdapter, cache.NewObjectLRUDefault())
+	objects := &gitObjects{
+		fs: adapter, cache: cache.NewObjectLRU(4 << 20),
+		inflated: maxInflatedGitBytes, blobLimit: maxDiffText,
+	}
+	g := &gitView{p: p, ctx: ctx, root: root, refs: refs, packedRefs: packedRefs, objects: objects, pathsLeft: maxGitVisitedPaths}
+	head, err := g.reference(plumbing.HEAD)
 	if err != nil {
 		g.close()
 		return nil, errGit
@@ -63,7 +75,7 @@ func openGit(ctx context.Context, p *project) (*gitView, error) {
 		}
 	}
 
-	ref, err := storer.ResolveReference(store, plumbing.HEAD)
+	ref, err := g.followRef(head, false)
 	if err == nil {
 		g.head = ref.Hash()
 	} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
@@ -75,7 +87,9 @@ func openGit(ctx context.Context, p *project) (*gitView, error) {
 }
 
 func (g *gitView) close() {
-	_ = g.store.Close()
+	g.objects.close()
+	_ = g.refs.Close()
+	_ = g.packedRefs.Close()
 	_ = g.root.Close()
 }
 
@@ -96,7 +110,7 @@ func (g *gitView) tree(hash plumbing.Hash) (map[string]gitItem, error) {
 		return items, nil
 	}
 
-	commit, err := object.GetCommit(g.store, hash)
+	commit, err := object.GetCommit(g.objects, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -106,19 +120,20 @@ func (g *gitView) tree(hash plumbing.Hash) (map[string]gitItem, error) {
 		return nil, err
 	}
 
-	budget := maxGitPaths
-	err = g.collectTree(tree, ".", items, &budget)
+	budget, pathBytes := maxGitPaths, maxGitPathBytes
+	err = g.collectTree(tree, ".", items, &budget, &pathBytes)
 	return items, err
 }
 
-func (g *gitView) collectTree(tree *object.Tree, dir string, items map[string]gitItem, budget *int) error {
+func (g *gitView) collectTree(tree *object.Tree, dir string, items map[string]gitItem, budget, pathBytes *int) error {
 	for _, entry := range tree.Entries {
 		if err := g.ctx.Err(); err != nil {
 			return err
 		}
 
 		*budget--
-		if *budget < 0 {
+		g.pathsLeft--
+		if *budget < 0 || g.pathsLeft < 0 {
 			return errScan
 		}
 
@@ -127,17 +142,22 @@ func (g *gitView) collectTree(tree *object.Tree, dir string, items map[string]gi
 		}
 
 		name := path.Join(dir, entry.Name)
+		*pathBytes -= len(name)
+		if *pathBytes < 0 {
+			return errGitLimit
+		}
+
 		if !g.p.allowed(name) {
 			continue
 		}
 
 		if entry.Mode == filemode.Dir {
-			subtree, err := object.GetTree(g.store, entry.Hash)
+			subtree, err := object.GetTree(g.objects, entry.Hash)
 			if err != nil {
 				return err
 			}
 
-			if err := g.collectTree(subtree, name, items, budget); err != nil {
+			if err := g.collectTree(subtree, name, items, budget, pathBytes); err != nil {
 				return err
 			}
 		} else if regularGitMode(entry.Mode) {
@@ -146,30 +166,6 @@ func (g *gitView) collectTree(tree *object.Tree, dir string, items map[string]gi
 	}
 
 	return nil
-}
-
-func (g *gitView) index() (map[string]gitItem, error) {
-	idx, err := g.store.Index()
-	if err != nil {
-		return nil, err
-	}
-
-	if len(idx.Entries) > maxGitPaths {
-		return nil, errScan
-	}
-
-	items := make(map[string]gitItem)
-	for _, entry := range idx.Entries {
-		if err := g.ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		if g.p.allowed(entry.Name) && regularGitMode(entry.Mode) {
-			items[entry.Name] = gitItem{hash: entry.Hash, mode: entry.Mode, conflict: entry.Stage != 0}
-		}
-	}
-
-	return items, nil
 }
 
 func (g *gitView) workItem(name string, maxSize int64) gitItem {
@@ -188,7 +184,7 @@ func (g *gitView) workItem(name string, maxSize int64) gitItem {
 	}
 
 	hasher := plumbing.NewHasher(plumbing.BlobObject, info.Size())
-	n, err := io.Copy(hasher, io.LimitReader(gitReadFile{f, g.ctx}, maxSize+1))
+	n, err := io.Copy(hasher, g.objects.fs.input(f, info))
 	if err != nil || n != info.Size() {
 		return gitItem{unknown: true}
 	}
@@ -315,51 +311,6 @@ func (s *snapshot) gitStatus(ctx context.Context, in pathArgs) (result, error) {
 	return page.finish(s.status(g, in.Path, func(row statusRow) bool { return page.add(row) }))
 }
 
-var fullHash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-
-func (g *gitView) base(value string) (plumbing.Hash, error) {
-	if value == "" || value == "HEAD" {
-		return g.head, nil
-	}
-
-	if fullHash.MatchString(value) {
-		return plumbing.NewHash(value), nil
-	}
-
-	if len(value) > 255 || !g.p.allowed(value) || strings.HasPrefix(value, "-") {
-		return plumbing.ZeroHash, requestError("invalid Git base")
-	}
-
-	names := []string{"refs/heads/" + value, "refs/tags/" + value, "refs/remotes/" + value}
-	if strings.HasPrefix(value, "refs/") {
-		names = []string{value}
-	}
-
-	for _, name := range names {
-		refName := plumbing.ReferenceName(name)
-		if refName.Validate() != nil {
-			continue
-		}
-
-		ref, err := storer.ResolveReference(g.store, refName)
-		if err != nil {
-			continue
-		}
-
-		hash := ref.Hash()
-		for range 8 {
-			tag, err := object.GetTag(g.store, hash)
-			if err != nil {
-				return hash, nil
-			}
-
-			hash = tag.Target
-		}
-	}
-
-	return plumbing.ZeroHash, requestError("Git base reference unavailable")
-}
-
 type diffRow struct {
 	Path      string `json:"path"`
 	Change    string `json:"change"`
@@ -375,7 +326,7 @@ func (g *gitView) blob(item gitItem, limit int64) ([]byte, error) {
 		return nil, nil
 	}
 
-	blob, err := object.GetBlob(g.store, item.hash)
+	blob, err := object.GetBlob(g.objects, item.hash)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +359,7 @@ func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 		return result{}, err
 	}
 	defer g.close()
+	g.objects.blobLimit = min(s.config.MaxFileBytes, maxDiffText)
 	index, err := g.index()
 	if err != nil {
 		return result{}, err
@@ -415,7 +367,7 @@ func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 
 	before := index
 	if in.Staged || in.Base != "" {
-		base, err := g.base(in.Base)
+		base, err := g.base(in.Base, s.config.Projects[in.Project].AllowUnreachableGitHistory)
 		if err != nil {
 			return result{}, err
 		}
@@ -472,6 +424,9 @@ func (s *snapshot) diffFile(g *gitView, page *page, name, kind string, old, next
 		after, afterErr = g.blob(next, limit)
 	case !next.hash.IsZero():
 		after, _, afterErr = readText(g.ctx, g.p.root, name, limit)
+		if afterErr == nil && plumbing.ComputeHash(plumbing.BlobObject, after) != next.hash {
+			afterErr = errGitFormat
+		}
 	}
 
 	if beforeErr != nil || afterErr != nil {
@@ -547,40 +502,28 @@ func (s *snapshot) gitLog(ctx context.Context, in pathArgs) (result, error) {
 		return page.result, nil
 	}
 
-	head, err := object.GetCommit(g.store, g.head)
-	if err != nil {
-		return result{}, err
+	done, err := g.walkCommits([]plumbing.Hash{g.head}, make(map[plumbing.Hash]bool),
+		func(commit *object.Commit) (bool, error) {
+			visible, err := g.visibleCommit(commit, in.Path)
+			if err != nil {
+				return false, err
+			}
+
+			return visible && !page.add(map[string]any{
+				"commit": commit.Hash.String(), "committed_at": commit.Committer.When.UTC(),
+			}), nil
+		})
+	if done {
+		return page.result, nil
 	}
 
-	iter := object.NewCommitPreorderIter(head, nil, nil)
-	defer iter.Close()
-	for range maxHistoryScan {
-		if err := ctx.Err(); err != nil {
-			return result{}, err
-		}
-
-		commit, err := iter.Next()
-		if errors.Is(err, io.EOF) {
-			return page.result, nil
-		}
-
-		if err != nil {
-			return result{}, err
-		}
-
-		visible, err := g.visibleCommit(commit, in.Path)
-		if err != nil {
-			return page.finish(err)
-		}
-
-		if visible && !page.add(map[string]any{"commit": commit.Hash.String(), "committed_at": commit.Committer.When.UTC()}) {
-			return page.result, nil
-		}
+	if errors.Is(err, errGitLimit) || errors.Is(err, errScan) {
+		page.Truncated = true
+		page.Notice = "Git history inspection limit reached."
+		return page.result, nil
 	}
 
-	page.Truncated = true
-	page.Notice = "Commit traversal limit reached."
-	return page.result, nil
+	return page.finish(err)
 }
 
 func (g *gitView) visibleCommit(commit *object.Commit, scope string) (bool, error) {

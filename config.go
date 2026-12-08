@@ -22,9 +22,10 @@ import (
 const maxConfigBytes = 1 << 20
 
 type projectConfig struct {
-	Root        string   `toml:"root"`
-	Description string   `toml:"description,omitempty"`
-	Exclude     []string `toml:"exclude,omitempty"`
+	AllowUnreachableGitHistory bool     `toml:"allow_unreachable_git_history,omitempty"`
+	Root                       string   `toml:"root"`
+	Description                string   `toml:"description,omitempty"`
+	Exclude                    []string `toml:"exclude,omitempty"`
 }
 
 type config struct {

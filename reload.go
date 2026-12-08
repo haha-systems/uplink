@@ -18,7 +18,6 @@ import (
 type snapshot struct {
 	config   config
 	projects map[string]*project
-	rg       string
 	// Reference counts and retirement are protected by service.mu.
 	users   int
 	retired bool
@@ -69,7 +68,7 @@ func buildSnapshot(c config, name, audit string, old *snapshot) (*snapshot, erro
 		c.Projects[alias] = spec
 	}
 
-	next := &snapshot{config: c, projects: make(map[string]*project), rg: ripgrepPath()}
+	next := &snapshot{config: c, projects: make(map[string]*project)}
 	for _, alias := range slices.Sorted(maps.Keys(c.Projects)) {
 		spec := c.Projects[alias]
 		root, err := pinProject(alias, spec.Root, old)

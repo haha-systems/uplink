@@ -34,15 +34,17 @@ const (
 var errGit = requestError("local Git repository unavailable or unsupported")
 
 type gitView struct {
-	p          *project
-	ctx        context.Context
-	refs       *filesystem.Storage
-	packedRefs *filesystem.Storage
-	objects    *gitObjects
-	pathsLeft  int
-	root       *os.File
-	head       plumbing.Hash
-	branch     string
+	p           *project
+	ctx         context.Context
+	refs        *filesystem.Storage
+	packedRefs  *filesystem.Storage
+	objects     *gitObjects
+	pathsLeft   int
+	workBuffer  []byte
+	historyTree *object.Tree
+	root        *os.File
+	head        plumbing.Hash
+	branch      string
 }
 
 func openGit(ctx context.Context, p *project) (*gitView, error) {
@@ -184,7 +186,11 @@ func (g *gitView) workItem(name string, maxSize int64) gitItem {
 	}
 
 	hasher := plumbing.NewHasher(plumbing.BlobObject, info.Size())
-	n, err := io.Copy(hasher, g.objects.fs.input(f, info))
+	if g.workBuffer == nil {
+		g.workBuffer = make([]byte, 32<<10)
+	}
+
+	n, err := io.CopyBuffer(hasher, g.objects.fs.input(f, info), g.workBuffer)
 	if err != nil || n != info.Size() {
 		return gitItem{unknown: true}
 	}
@@ -232,7 +238,7 @@ type statusRow struct {
 	Unstaged string `json:"unstaged,omitempty"`
 }
 
-func (s *snapshot) status(g *gitView, scope string, visit func(statusRow) bool) error {
+func (s *snapshot) status(g *gitView, scope string, visit func(statusRow) bool, unavailable func()) error {
 	head, err := g.tree(g.head)
 	if err != nil {
 		return err
@@ -243,6 +249,14 @@ func (s *snapshot) status(g *gitView, scope string, visit func(statusRow) bool) 
 		return err
 	}
 
+	if err := s.statusTracked(g, scope, head, index, visit); err != nil {
+		return err
+	}
+
+	return s.statusUntracked(g, scope, index, visit, unavailable)
+}
+
+func (s *snapshot) statusTracked(g *gitView, scope string, head, index map[string]gitItem, visit func(statusRow) bool) error {
 	for _, name := range unionPaths(head, index) {
 		if err := g.ctx.Err(); err != nil {
 			return err
@@ -263,11 +277,21 @@ func (s *snapshot) status(g *gitView, scope string, visit func(statusRow) bool) 
 		}
 	}
 
+	return nil
+}
+
+func (s *snapshot) statusUntracked(g *gitView, scope string, index map[string]gitItem, visit func(statusRow) bool,
+	unavailable func(),
+) error {
 	start := "."
 	if scope != "" && scope != "." {
 		f, info, err := openBelow(g.p.root, scope, false)
 		if err != nil {
-			return nil
+			if !errors.Is(err, fs.ErrNotExist) && unavailable != nil {
+				unavailable()
+			}
+
+			return g.ctx.Err()
 		}
 
 		_ = f.Close()
@@ -276,10 +300,15 @@ func (s *snapshot) status(g *gitView, scope string, visit func(statusRow) bool) 
 		}
 	}
 
-	return g.p.walk(g.ctx, start, maxTreeDepth, s.config.RespectGitignore, func(item entry) bool {
-		_, tracked := index[item.Path]
-		return item.Kind != "file" || tracked || !under(item.Path, scope) ||
-			visit(statusRow{Path: item.Path, Unstaged: "untracked"})
+	opts := walkOptions{
+		ignore: s.config.RespectGitignore, unavailable: unavailable,
+		skipFile: func(name string) bool {
+			_, tracked := index[name]
+			return tracked || !under(name, scope)
+		},
+	}
+	return g.p.walkWith(g.ctx, start, maxTreeDepth, opts, func(item entry) bool {
+		return item.Kind != "file" || visit(statusRow{Path: item.Path, Unstaged: "untracked"})
 	})
 }
 
@@ -308,7 +337,15 @@ func (s *snapshot) gitStatus(ctx context.Context, in pathArgs) (result, error) {
 	}
 	defer g.close()
 	page := s.page(in.Offset, in.Limit, map[string]string{"branch": g.branch, "head": g.head.String()})
-	return page.finish(s.status(g, in.Path, func(row statusRow) bool { return page.add(row) }))
+	err = s.status(g, in.Path, func(row statusRow) bool {
+		added := page.add(row)
+		if added && (row.Unstaged == "unavailable" || row.Staged == "unavailable") {
+			page.markIncomplete("Some Git working tree data is unavailable.")
+		}
+
+		return added
+	}, page.unavailableEntry)
+	return page.finishGit(err)
 }
 
 type diffRow struct {
@@ -354,6 +391,7 @@ func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 		return result{}, err
 	}
 
+	page := s.page(in.Offset, in.Limit, nil)
 	g, err := openGit(ctx, p)
 	if err != nil {
 		return result{}, err
@@ -362,7 +400,7 @@ func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 	g.objects.blobLimit = min(s.config.MaxFileBytes, maxDiffText)
 	index, err := g.index()
 	if err != nil {
-		return result{}, err
+		return page.finishGit(err)
 	}
 
 	before := index
@@ -374,11 +412,10 @@ func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 
 		before, err = g.tree(base)
 		if err != nil {
-			return result{}, err
+			return page.finishGit(err)
 		}
 	}
 
-	page := s.page(in.Offset, in.Limit, nil)
 	for _, name := range unionPaths(before, index) {
 		if ctx.Err() != nil {
 			return result{}, ctx.Err()
@@ -407,6 +444,7 @@ func (s *snapshot) gitDiff(ctx context.Context, in diffArgs) (result, error) {
 func (s *snapshot) diffFile(g *gitView, page *page, name, kind string, old, next gitItem, staged bool) bool {
 	row := diffRow{Path: name, Change: kind}
 	if kind == "unavailable" || kind == "conflict" {
+		page.markIncomplete("Some Git text edits are unavailable.")
 		return page.add(row)
 	}
 
@@ -430,6 +468,7 @@ func (s *snapshot) diffFile(g *gitView, page *page, name, kind string, old, next
 	}
 
 	if beforeErr != nil || afterErr != nil {
+		page.markIncomplete("Some Git text edits are unavailable.")
 		row.Note = "text edits unavailable for binary, oversized or unreadable data"
 		return page.add(row)
 	}
@@ -492,12 +531,12 @@ func (s *snapshot) gitLog(ctx context.Context, in pathArgs) (result, error) {
 		return result{}, err
 	}
 
+	page := s.page(in.Offset, in.Limit, nil)
 	g, err := openGit(ctx, p)
 	if err != nil {
 		return result{}, err
 	}
 	defer g.close()
-	page := s.page(in.Offset, in.Limit, nil)
 	if g.head.IsZero() {
 		return page.result, nil
 	}
@@ -517,44 +556,23 @@ func (s *snapshot) gitLog(ctx context.Context, in pathArgs) (result, error) {
 		return page.result, nil
 	}
 
-	if errors.Is(err, errGitLimit) || errors.Is(err, errScan) {
-		page.Truncated = true
-		page.Notice = "Git history inspection limit reached."
-		return page.result, nil
-	}
-
-	return page.finish(err)
+	return page.finishGit(err)
 }
 
-func (g *gitView) visibleCommit(commit *object.Commit, scope string) (bool, error) {
-	current, err := g.tree(commit.Hash)
-	if err != nil {
-		return false, err
+func (p *page) finishGit(err error) (result, error) {
+	switch {
+	case err == nil, errors.Is(err, errPageFull), errors.Is(err, errScan):
+		return p.finish(err)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return result{}, err
+	case errors.Is(err, errGitLimit):
+		p.markIncomplete("Git inspection exceeded a resource limit.")
+	default:
+		p.markIncomplete("Git data is unavailable, malformed or unsupported.")
 	}
 
-	var parent plumbing.Hash
-	if len(commit.ParentHashes) > 0 {
-		parent = commit.ParentHashes[0]
-	}
-
-	before, err := g.tree(parent)
-	if err != nil {
-		return false, err
-	}
-
-	for name, item := range current {
-		if under(name, scope) && before[name] != item {
-			return true, nil
-		}
-	}
-
-	for name := range before {
-		if _, exists := current[name]; !exists && under(name, scope) {
-			return true, nil
-		}
-	}
-
-	return false, nil
+	p.Truncated = true
+	return p.finish(nil)
 }
 
 func (s *snapshot) projectContext(ctx context.Context, in projectArgs) (result, error) {
@@ -564,6 +582,7 @@ func (s *snapshot) projectContext(ctx context.Context, in projectArgs) (result, 
 	}
 
 	meta := map[string]any{"project": p.name, "description": p.description}
+	gitIncomplete := false
 	g, err := openGit(ctx, p)
 	if err == nil {
 		defer g.close()
@@ -576,6 +595,8 @@ func (s *snapshot) projectContext(ctx context.Context, in projectArgs) (result, 
 			}
 
 			switch row.Unstaged {
+			case "unavailable":
+				gitIncomplete = true
 			case "untracked":
 				counts["untracked"]++
 			case "":
@@ -584,15 +605,23 @@ func (s *snapshot) projectContext(ctx context.Context, in projectArgs) (result, 
 			}
 
 			return true
-		})
-		if err == nil {
+		}, func() { gitIncomplete = true })
+		if err == nil && !gitIncomplete {
 			meta["working_tree"] = counts
 		} else {
+			gitIncomplete = true
 			meta["working_tree_note"] = "Unable to complete working tree scan."
 		}
+	} else {
+		gitIncomplete = true
+		meta["working_tree_note"] = "Git repository data is unavailable or unsupported."
 	}
 
 	page := s.page(0, s.config.MaxSearchResults, meta)
+	if gitIncomplete {
+		page.markIncomplete("Git working tree summary is incomplete or unavailable.")
+	}
+
 	for _, name := range []string{"README.md", "README.rst", "README.txt", "README", "readme.md"} {
 		if !p.allowed(name) {
 			continue
@@ -608,9 +637,8 @@ func (s *snapshot) projectContext(ctx context.Context, in projectArgs) (result, 
 		}
 	}
 
-	out, err := page.finish(p.walk(ctx, ".", 2, s.config.RespectGitignore, func(item entry) bool {
-		return page.add(item)
-	}))
+	opts := walkOptions{ignore: s.config.RespectGitignore, unavailable: page.unavailableEntry}
+	out, err := page.finish(p.walkWith(ctx, ".", 2, opts, func(item entry) bool { return page.add(item) }))
 	out.NextOffset = nil
 	return out, err
 }

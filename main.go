@@ -214,11 +214,7 @@ func doctor(name string, out io.Writer) error {
 		}
 	}
 
-	if s.current.rg != "" {
-		fmt.Fprintf(out, "ripgrep %s · native scanner for small files and regex\n", s.current.rg)
-	} else {
-		fmt.Fprintln(out, "Native Go search")
-	}
+	fmt.Fprintln(out, "Native Go search")
 
 	fmt.Fprintf(out, "Audit logging enabled: %t\n", c.Audit)
 	return nil

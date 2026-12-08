@@ -4,7 +4,7 @@ Uplink is a local, read-only MCP server for software projects you explicitly reg
 
 ## Install and register a project
 
-Build with Go 1.27.1 or later. Install ripgrep separately if you want it available for larger literal searches.
+Build with Go 1.27.1 or later. Search runs in Go and needs no separate executable.
 
 ```sh
 make install
@@ -57,7 +57,11 @@ Git diff bases are limited to commits reachable from HEAD or visible branch, tag
 
 Use slash-separated paths relative to the alias. Use `.` for the top-level directory. Name patterns apply to the basename when they contain no slash. Other globs apply to the full relative path, and `**` can span directories. Discovery and search respect nested `.gitignore` files by default. A directly named file remains readable unless a security exclusion applies.
 
-List, find, read, search and Git results accept `offset` and `limit`. When a response includes `next_offset`, pass it back with the same arguments. Results read live state, so changes between calls can shift page boundaries. Inspect `truncated`, `notice` and per-item omission markers. A very long line can be clipped. Diff edits include their old or new line numbers. Binary, oversized and unreadable files can have a change summary without text edits.
+List, find, read, search, and Git results accept `offset` and `limit`. Pass `next_offset` with the same arguments to continue. For `find_files` and `list_directory`, prefer passing `next_cursor` as `cursor` with the same query and an omitted or zero offset. The cursor resumes after the last entry without reopening earlier subtrees. Results read live state, so edits between calls can shift page boundaries.
+
+When a `read_file` or `search` line has a `continuation`, call `read_file` with its project and path, the line number as `start_line`, and the returned `byte_offset` and `line_version`. Append each returned fragment in order. Repeat while a continuation is present. Omit the page offset when resuming a line. Each call reapplies the current project rules and verifies that the line's text still matches its version.
+
+`truncated` marks a page or line that did not fit in full. `incomplete` and `notice` identify data that could not be inspected, such as oversized search candidates, unreadable directories, or missing Git history. Git diffs can return change summaries without text edits for binary, oversized, or unreadable files.
 
 Try “Find allocator.go and review it,” “What has Codex changed in Ruga?”, or “Search Ghostdive for references to encryption” after registering those repositories.
 
@@ -116,4 +120,4 @@ After changing the listening address, transport, audit path, or binary, restart 
 
 Run `make check` for formatting, linting, race-enabled tests, vet and a clean executable build. Tests use synthetic temporary projects and repositories. The Git executable is used only to construct test fixtures.
 
-See [Security](SECURITY.md) for the trust boundary and limits.
+See [Security](SECURITY.md) for the trust boundary and limits, and [Benchmarks](BENCHMARKS.md) for measured results and the reproduction command.

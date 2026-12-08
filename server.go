@@ -52,6 +52,8 @@ func (s *snapshot) selectProjects(alias string) ([]*project, error) {
 type result struct {
 	Items      []json.RawMessage `json:"items"`
 	Truncated  bool              `json:"truncated"`
+	Incomplete bool              `json:"incomplete,omitempty"`
+	NextCursor string            `json:"next_cursor,omitempty"`
 	NextOffset *int              `json:"next_offset,omitempty"`
 	Metadata   any               `json:"metadata,omitempty"`
 	Notice     string            `json:"notice,omitempty"`
@@ -63,6 +65,7 @@ type page struct {
 	seen      int
 	limit     int
 	remaining int
+	lastEntry string
 }
 
 func (s *snapshot) page(offset, limit int, metadata any) *page {
@@ -73,7 +76,7 @@ func (s *snapshot) page(offset, limit int, metadata any) *page {
 	meta, _ := json.Marshal(metadata)
 	return &page{
 		result: result{Items: []json.RawMessage{}, Metadata: metadata},
-		skip:   offset, limit: limit, remaining: (s.config.MaxResponseBytes-384)/2 - len(meta)*2,
+		skip:   offset, limit: limit, remaining: (s.config.MaxResponseBytes-384)/2 - wireCost(meta),
 	}
 }
 
@@ -85,25 +88,67 @@ func (p *page) add(value any) bool {
 
 	raw, err := json.Marshal(value)
 	if err != nil || len(p.Items) >= p.limit || wireCost(raw) > p.remaining {
-		if len(p.Items) == 0 {
-			p.Items = append(p.Items, json.RawMessage(`{"omitted":"item exceeds byte budget"}`))
-			p.seen++
-		}
-
-		p.Truncated = true
-		p.NextOffset = new(p.seen)
-		return false
+		return p.omit()
 	}
 
+	return p.addRaw(raw)
+}
+
+func (p *page) addEntry(item entry) bool {
+	before := len(p.Items)
+	ok := p.add(item)
+	if ok && len(p.Items) > before {
+		p.lastEntry = item.Project + "/" + item.Path
+	}
+
+	return ok
+}
+
+func (p *page) unavailableEntry() {
+	p.markIncomplete("Some directory entries could not be inspected.")
+}
+
+func (p *page) addRaw(raw []byte) bool {
 	p.remaining -= wireCost(raw) + 1
 	p.Items = append(p.Items, raw)
 	p.seen++
 	return true
 }
 
+func (p *page) omit() bool {
+	if len(p.Items) == 0 {
+		p.Items = append(p.Items, json.RawMessage(`{"omitted":"item exceeds byte budget"}`))
+		p.seen++
+		p.markIncomplete("An item exceeds the response byte budget.")
+	}
+
+	return p.full()
+}
+
+func (p *page) full() bool {
+	p.Truncated = true
+	p.NextOffset = new(p.seen)
+	return false
+}
+
+func (p *page) markIncomplete(notice string) {
+	p.Incomplete = true
+	if p.Notice == "" {
+		p.Notice = notice
+	}
+}
+
 func wireCost(raw []byte) int {
-	quoted, _ := json.Marshal(string(raw))
-	return max(len(raw), len(quoted))
+	// json.Marshal produces compact, HTML-escaped JSON. Quoting that JSON
+	// as MCP text adds two delimiters and escapes its quotes and backslashes.
+	size := len(raw) + 2
+	for _, b := range raw {
+		if b == '"' || b == '\\' {
+			size++
+		}
+	}
+
+	return size
 }
 
 func (p *page) finish(err error) (result, error) {
@@ -111,10 +156,17 @@ func (p *page) finish(err error) (result, error) {
 	case err == nil, errors.Is(err, errPageFull):
 	case errors.Is(err, errScan):
 		p.Truncated = true
-		p.Notice = "Directory exceeds the scan limit."
+		p.markIncomplete("Directory exceeds the scan limit.")
 
 	default:
 		return result{}, err
+	}
+
+	if p.NextOffset != nil && p.lastEntry != "" {
+		raw, _ := json.Marshal(p.lastEntry)
+		if wireCost(raw)+32 <= p.remaining {
+			p.NextCursor = p.lastEntry
+		}
 	}
 
 	return p.result, nil

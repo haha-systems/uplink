@@ -177,26 +177,12 @@ func (g *gitObjects) inflate(r io.Reader, kind, typ plumbing.ObjectType, size in
 }
 
 func readExactGit(ctx context.Context, r io.Reader, size int) ([]byte, error) {
-	data := make([]byte, size)
-	for pos := 0; pos < len(data); {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		n, err := io.ReadFull(r, data[pos:min(len(data), pos+(32<<10))])
-		if err != nil {
-			return nil, err
-		}
-
-		pos += n
-	}
-
-	var tail [1]byte
-	if n, err := io.ReadFull(r, tail[:]); n != 0 || !errors.Is(err, io.EOF) {
+	data, err := readToSize(ctx, r, size)
+	if errors.Is(err, errReadSize) {
 		return nil, errGitFormat
 	}
 
-	return data, ctx.Err()
+	return data, err
 }
 
 func (g *gitObjects) packedObject(kind plumbing.ObjectType, id plumbing.Hash, depth int) (plumbing.ObjectType, []byte, error) {

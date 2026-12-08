@@ -192,20 +192,54 @@ func readText(ctx context.Context, root *os.File, name string, limit int64) ([]b
 		return nil, nil, err
 	}
 	defer file.Close()
-	if !info.Mode().IsRegular() || info.Size() > limit {
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > limit {
 		return nil, info, errFile
 	}
 
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
+	data, err := readToSize(ctx, file, int(info.Size()))
+	if errors.Is(err, errReadSize) {
+		return nil, info, errFile
+	}
+
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, info, err
 	}
 
-	if int64(len(data)) > limit || !utf8.Valid(data) || bytes.Contains(data, []byte{0}) {
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return nil, info, errFile
 	}
 
 	return data, info, ctx.Err()
+}
+
+var errReadSize = errors.New("input exceeds its expected size or cannot be checked")
+
+// readToSize allocates once from a size the caller has already validated.
+// A short read returns its partial data plus EOF. Extra bytes are rejected.
+func readToSize(ctx context.Context, reader io.Reader, size int) ([]byte, error) {
+	data := make([]byte, size)
+	for n := 0; n < len(data); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		k, err := io.ReadFull(reader, data[n:min(len(data), n+(64<<10))])
+		n += k
+		if err != nil {
+			return data[:n], err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var tail [1]byte
+	if got, err := io.ReadFull(reader, tail[:]); got != 0 || !errors.Is(err, io.EOF) {
+		return nil, errReadSize
+	}
+
+	return data, ctx.Err()
 }
 
 func textLines(data []byte) []string {
@@ -255,20 +289,27 @@ func (p *project) ignoreRules(ctx context.Context, dir string, inherited []gitig
 	return rules, nil
 }
 
-func (p *project) walk(ctx context.Context, start string, depth int, ignore bool, visit func(entry) bool) error {
+type walkOptions struct {
+	ignore      bool
+	after       string
+	skipFile    func(string) bool
+	unavailable func()
+}
+
+func (p *project) walkWith(ctx context.Context, start string, depth int, opts walkOptions, visit func(entry) bool) error {
 	if !p.allowed(start) {
 		return errPath
 	}
 
 	var inherited []gitignore.Pattern
-	if ignore && start != "." {
+	if opts.ignore && start != "." {
 		dir := "."
 		parts := strings.Split(start, "/")
 		for _, part := range parts {
 			var err error
 			inherited, err = p.ignoreRules(ctx, dir, inherited)
 			if err != nil {
-				return err
+				return reportWalkFailure(ctx, opts, err)
 			}
 
 			dir = path.Join(dir, part)
@@ -278,10 +319,10 @@ func (p *project) walk(ctx context.Context, start string, depth int, ignore bool
 		}
 	}
 
-	return p.walkDir(ctx, start, depth, ignore, inherited, visit)
+	return p.walkDir(ctx, start, depth, opts, inherited, visit)
 }
 
-func (p *project) walkDir(ctx context.Context, dir string, depth int, ignore bool, rules []gitignore.Pattern, visit func(entry) bool) error {
+func (p *project) walkDir(ctx context.Context, dir string, depth int, opts walkOptions, rules []gitignore.Pattern, visit func(entry) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -301,46 +342,93 @@ func (p *project) walkDir(ctx context.Context, dir string, depth int, ignore boo
 		return errScan
 	}
 
-	if ignore {
+	if opts.ignore {
 		rules, err = p.ignoreRules(ctx, dir, rules)
 		if err != nil {
-			return err
+			return reportWalkFailure(ctx, opts, err)
 		}
 	}
 
 	sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
 	matcher := gitignore.NewMatcher(rules)
+	resumeName, resumeRest, _ := strings.Cut(opts.after, "/")
 	for _, child := range children {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		name := path.Join(dir, child.Name())
-		if !p.allowed(name) || matcher.Match(strings.Split(name, "/"), child.IsDir()) {
+		if child.Name() < resumeName || (child.Name() == resumeName && !child.IsDir()) {
 			continue
 		}
 
-		childFile, info, err := openBelow(p.root, name, child.IsDir())
-		if err != nil {
-			continue
+		childOpts := opts
+		childOpts.after = ""
+		resuming := child.Name() == resumeName
+		if resuming {
+			childOpts.after = resumeRest
 		}
 
-		_ = childFile.Close()
-		item := entry{Project: p.name, Path: name, Kind: "file", Size: info.Size(), Modified: info.ModTime()}
-		if info.IsDir() {
-			item = entry{Project: p.name, Path: name, Kind: "directory"}
-		}
-
-		if !visit(item) {
-			return errPageFull
-		}
-
-		if info.IsDir() && depth > 1 && strings.Count(name, "/")+1 < maxTreeDepth {
-			if err := p.walkDir(ctx, name, depth-1, ignore, rules, visit); err != nil {
-				return err
-			}
+		if err := p.walkChild(ctx, dir, depth, child, childOpts, rules, matcher, resuming, visit); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+func (p *project) walkChild(ctx context.Context, dir string, depth int, child fs.DirEntry, opts walkOptions,
+	rules []gitignore.Pattern, matcher gitignore.Matcher, resuming bool, visit func(entry) bool,
+) error {
+	name := path.Join(dir, child.Name())
+	if !p.allowed(name) || matcher.Match(strings.Split(name, "/"), child.IsDir()) {
+		return nil
+	}
+
+	// Every item returned or traversed still passes the descriptor checks.
+	if !child.IsDir() && (!child.Type().IsRegular() || (opts.skipFile != nil && opts.skipFile(name))) {
+		return nil
+	}
+
+	childFile, info, err := openBelow(p.root, name, child.IsDir())
+	if err != nil {
+		if errors.Is(err, errPath) {
+			return nil
+		}
+
+		return reportWalkFailure(ctx, opts, err)
+	}
+
+	_ = childFile.Close()
+	item := entry{Project: p.name, Path: name, Kind: "directory"}
+	if !info.IsDir() {
+		item = entry{Project: p.name, Path: name, Kind: "file", Size: info.Size(), Modified: info.ModTime()}
+	}
+
+	if !resuming && !visit(item) {
+		return errPageFull
+	}
+
+	if !info.IsDir() || depth <= 1 || strings.Count(name, "/")+1 >= maxTreeDepth {
+		return nil
+	}
+
+	err = p.walkDir(ctx, name, depth-1, opts, rules, visit)
+	if err == nil || errors.Is(err, errScan) || errors.Is(err, errPageFull) {
+		return err
+	}
+
+	return reportWalkFailure(ctx, opts, err)
+}
+
+func reportWalkFailure(ctx context.Context, opts walkOptions, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if opts.unavailable == nil {
+		return err
+	}
+
+	opts.unavailable()
 	return nil
 }

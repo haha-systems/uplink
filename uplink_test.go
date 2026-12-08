@@ -46,7 +46,7 @@ func fixture(t *testing.T) (string, config, string) {
 	return filepath.Join(dir, "config.toml"), c, root
 }
 
-func writeFixture(t *testing.T, root, name, data string) {
+func writeFixture(t testing.TB, root, name, data string) {
 	t.Helper()
 	file := filepath.Join(root, name)
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
@@ -509,26 +509,6 @@ func TestBoundaryDuringSymlinkReplacement(t *testing.T) {
 
 		default:
 		}
-	}
-}
-
-func TestRipgrepInputIsData(t *testing.T) {
-	rg, err := exec.LookPath("rg")
-	if err != nil {
-		t.Skip("ripgrep unavailable")
-	}
-
-	data := bytes.Repeat([]byte("synthetic line\n"), 4000)
-	if rgCandidate(t.Context(), rg, "--version", data) {
-		t.Fatal("argument-like query should not match")
-	}
-
-	if !rgCandidate(t.Context(), rg, "--version", append(data, []byte("--version\n")...)) {
-		t.Fatal("literal query should match")
-	}
-
-	if rgCandidate(t.Context(), rg, ".*", data) {
-		t.Fatal("literal query interpreted as regular expression")
 	}
 }
 

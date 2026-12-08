@@ -31,14 +31,14 @@ func gitFixture(t *testing.T) (*service, string) {
 	return startTestService(t, c, name), root
 }
 
-func writeLoose(t *testing.T, root string, typ plumbing.ObjectType, data []byte) plumbing.Hash {
+func writeLoose(t testing.TB, root string, typ plumbing.ObjectType, data []byte) plumbing.Hash {
 	t.Helper()
 	id := plumbing.ComputeHash(typ, data)
 	writeDeclaredLoose(t, root, id, typ, int64(len(data)), data)
 	return id
 }
 
-func writeDeclaredLoose(t *testing.T, root string, id plumbing.Hash, typ plumbing.ObjectType, size int64, data []byte) {
+func writeDeclaredLoose(t testing.TB, root string, id plumbing.Hash, typ plumbing.ObjectType, size int64, data []byte) {
 	t.Helper()
 	var buf bytes.Buffer
 	z := zlib.NewWriter(&buf)

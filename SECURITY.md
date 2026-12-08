@@ -30,7 +30,7 @@ The Git reader limits on-disk inputs before decoding. A request can open up to 3
 
 Uplink uses go-git for reference and pack-index decoding, pack entry scanning, bounded delta application, and object decoding. It verifies decoded Git object IDs but does not re-scan and validate every object or checksum the entire pack. It checks cancellation between reads, object operations, and traversal steps. Go-git and zlib may finish a bounded CPU step after cancellation, and filesystem calls can block in the kernel. Repositories can change between reads, so a request may fail during a concurrent checkout or repack. Open descriptors resist pathname replacement, and diffs discard working bytes that no longer match the status hash. The limits reduce exposure to malformed repositories. They do not provide process isolation or a hard process memory ceiling.
 
-If ripgrep is present at a standard trusted installation path, it can rule out literal matches in larger text files. It receives only already validated text on stdin, uses fixed flags and an explicit pattern argument, and returns a match status. Uplink generates matching lines itself. Small files and regular expressions use Go. Maintain control of the executable at the chosen installation path.
+Search runs in Go on bounded, validated text read through the project descriptor. Directory cursors resume enumeration by path order and confer no access to a path. Line continuations recheck the project and exclusion rules and verify the line's content hash before returning more bytes.
 
 ## Limits and audit
 

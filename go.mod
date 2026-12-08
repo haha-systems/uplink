@@ -2,6 +2,8 @@ module github.com/haha-systems/uplink
 
 go 1.27.1
 
+toolchain go1.27.4
+
 require (
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/go-git/go-billy/v5 v5.9.2

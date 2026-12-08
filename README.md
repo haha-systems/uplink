@@ -1,14 +1,50 @@
 # Uplink
 
-Uplink is a local, read-only MCP server for software projects you explicitly register. It supports Streamable HTTP and stdio on macOS and Linux 5.6 or later. It reads the current filesystem and Git repository on demand and runs as a single executable.
+Uplink is a local, read-only MCP server for software projects you explicitly register. It supports Streamable HTTP and stdio on macOS 13 or later and Linux 5.6 or later. It reads the current filesystem and Git repository on demand and runs as a single executable.
 
 ## Install and register a project
 
-Build with Go 1.27.1 or later. Search runs in Go and needs no separate executable.
+Release archives cover macOS and Linux on ARM64 and AMD64. Each contains a single executable and example configuration. Search has no external runtime dependency.
+
+### Install an approved release archive
+
+In [GitHub Releases](https://github.com/haha-systems/uplink/releases), download the archive for your platform and its `SHA256SUMS`. Versions listed in Actions artifacts are candidates. On macOS and Linux, `uname -m` reports `arm64` or `aarch64` for ARM64, and `x86_64` for AMD64. This example uses the macOS ARM64 archive:
+
+```sh
+archive=uplink_0.1.0_darwin_arm64.tar.gz
+awk -v file="$archive" '$2 == file { print }' SHA256SUMS | shasum -a 256 -c - &&
+  tar -xzf "$archive" &&
+  install -d "$HOME/.local/bin" &&
+  install -m 0755 "${archive%.tar.gz}/uplink" "$HOME/.local/bin/uplink"
+export PATH="$HOME/.local/bin:$PATH"
+uplink version
+```
+
+Linux systems without `shasum` can use `sha256sum -c -` in the checksum command. Run the extraction only after verification succeeds.
+
+### Install with Homebrew
+
+Once the maintainer publishes the matching formula in a tap, use its owner and tap name:
+
+```sh
+brew install OWNER/TAP/uplink
+uplink version
+```
+
+The formula selects the archive and checksum for your platform. The release build supplies the formula and its matching checksums. [Release process](RELEASE.md)
+
+### Build from source
+
+Use Go 1.27.1 or later. The repository selects Go 1.27.4 for development and release builds.
 
 ```sh
 make install
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Register your first project
+
+```sh
 uplink init
 uplink project add ruga /absolute/path/to/ruga "Ruga source and tests"
 uplink project list
@@ -116,8 +152,20 @@ launchctl print "gui/$(id -u)/com.uplink.server"
 
 After changing the listening address, transport, audit path, or binary, restart with `launchctl kickstart -k "gui/$(id -u)/com.uplink.server"`. Unload with `launchctl bootout "gui/$(id -u)/com.uplink.server"`. This launch agent runs Uplink. Run the official tunnel client separately with the runtime key provisioned through your local secret store.
 
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| The binary will not start | Check `uname -m` and the archive name. Uplink requires macOS 13 or a Linux kernel with `openat2` support, normally Linux 5.6 or later. Linux containers must permit that syscall. |
+| `doctor` rejects the configuration | Confirm the server user owns the file and its mode is `0600` or `0400`. Use a regular file in a trusted directory. Check the path specified by `--config`. |
+| A project change does not appear | Allow one reload interval, then inspect the server's stderr for a rejected update. A failing update leaves the previous authorised project set active. |
+| HTTP returns 401 or 403 | For 401, supply the configured bearer token. For 403, use the loopback Host and port configured for Uplink. Browser Origin headers are rejected. |
+| Git results are incomplete | Run the request with a narrower path. Check [supported Git formats and limits](SECURITY.md#git-and-search) if the data remains unavailable. |
+| Responses report an audit error | Check free space, ownership and permissions in the local audit directory. Uplink withholds tool data until auditing works again. |
+| The tunnel is missing or cannot find tools | Confirm `tunnel-client doctor` succeeds and the runtime is ready. Check the tunnel's workspace association and your permissions. For stdio, pass an absolute path to the Uplink binary and configuration. |
+
 ## Development
 
-Run `make check` for formatting, linting, race-enabled tests, vet and a clean executable build. Tests use synthetic temporary projects and repositories. The Git executable is used only to construct test fixtures.
+Run `make check` for formatting validation, linting, race-enabled tests, vet, and a clean executable build. Use `make lint` to apply formatting and rerun lint. Run `make ci-tools` to install the pinned check tools, `make vuln` to scan packages and the built binary, and `make fuzz` to exercise the fuzz targets. See the [release checklist](RELEASE.md) for distribution and security acceptance. Tests use synthetic temporary projects and repositories. The Git executable is used only to construct test fixtures.
 
 See [Security](SECURITY.md) for the trust boundary and limits, and [Benchmarks](BENCHMARKS.md) for measured results and the reproduction command.

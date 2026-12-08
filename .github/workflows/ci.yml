@@ -1,0 +1,33 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify dependencies
+        run: go mod verify
+      - name: Install build checks
+        run: make ci-tools
+      - name: Format, lint, race, vet and build
+        run: make check GOLANGCI_LINT=./bin/tools/golangci-lint
+      - name: Scan packages and linked binaries
+        run: make vuln
+      - name: Fuzz parsers and pagination
+        if: matrix.runner == 'ubuntu-24.04' || matrix.runner == 'macos-15'
+        run: make fuzz FUZZ_TIME=5s

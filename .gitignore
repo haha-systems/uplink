@@ -9,3 +9,4 @@ bin/
 .claude/
 .DS_Store
 ci/
+dist/

@@ -1,5 +1,9 @@
 # Security
 
+## Report a vulnerability privately
+
+Use **Security → Advisories → Report a vulnerability** in the Uplink GitHub repository. Include the Uplink version, operating system, affected transport, and concise reproduction details. Use a synthetic fixture and remove credentials, private source, tunnel IDs, and local paths. If the report form is unavailable, use an existing private maintainer contact. Keep reports out of public issues and discussions. [Private vulnerability report form](https://github.com/haha-systems/uplink/security/advisories/new)
+
 ## Trust boundary
 
 The local operator controls the configuration, executable, project registration and tunnel access. Start with specific project roots and run Uplink as an unprivileged user. Keep its configuration and audit log in a private directory outside registered projects. Each authenticated caller can inspect every registered alias. HTTP binds only to loopback, checks the request Host and rejects browser Origin headers. When HTTP bearer authentication is configured, Uplink compares fixed-size token hashes in constant time and strips the Authorization header before MCP dispatch. Missing and invalid credentials receive the same challenge. Authorization headers stay out of tool audit records and authentication errors. Without a token, other local processes can access the loopback endpoint. Prefer stdio with Secure MCP Tunnel when the tunnel client can launch Uplink. Restrict who can use the tunnel or plugin.
@@ -37,5 +41,3 @@ Search runs in Go on bounded, validated text read through the project descriptor
 Defaults are 1 MiB per readable file, 256 KiB per tool response, 100 items per page, four active tool requests and a 15-second deadline. The server also limits HTTP body size, traversal depth, per-directory entries, Git paths and history traversal. Deadlines are checked during traversal and I/O, but the kernel can delay returning a filesystem call. Repository data is parsed locally, so keep the binary and its dependencies updated.
 
 By default, the audit file is local JSON Lines with owner-only permissions. It records dispatched tool name, known project alias, allowed requested relative path, outcome and duration. Unrecognised aliases and excluded or invalid paths are redacted. Query strings, tool result contents, revisions, credentials and absolute request paths are omitted. Filenames and aliases are still sensitive metadata. SDK schema rejections and pre-dispatch HTTP rejections never enter the tool audit. The active log rotates to a single `.1` archive at `audit_max_bytes` (4 MiB per file by default). A private advisory lock serialises append and rotation across local Uplink processes. When auditing is enabled, a write or rotation failure is reported on stderr and the tool returns an audit error in place of its result. Repair the log directory or file permissions and retry. Log files reopen on each call.
-
-Report security issues privately to the project maintainer.

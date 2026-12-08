@@ -4408,9 +4408,8 @@ linters:
       # Enforces newlines (or comments) after every multi-line if statement.
       # Default: false
       multi-if: true
-      # Enforces newlines (or comments) after every multi-line function signature.
-      # Default: false
-      multi-func: true
+      # gofumpt removes blank lines at the start of a function body.
+      multi-func: false
 
     wrapcheck:
       # An array of strings specifying additional substrings of signatures to ignore.

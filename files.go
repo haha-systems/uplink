@@ -169,7 +169,12 @@ func (p *project) allowed(name string) bool {
 		return false
 	}
 
-	for prefix := normalized(name); prefix != "."; prefix = path.Dir(prefix) {
+	canonical := normalized(name)
+	if canonical != name && !validPath(canonical) {
+		return false
+	}
+
+	for prefix := canonical; prefix != "."; prefix = path.Dir(prefix) {
 		for _, patterns := range [][]string{defaultExcludes, p.exclude} {
 			for _, pattern := range patterns {
 				if globMatch(pattern, prefix) {

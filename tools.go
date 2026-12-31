@@ -102,6 +102,7 @@ func (s *service) server() *mcp.Server {
 		pathMeta, (*snapshot).gitLog)
 	register(s, server, "get_project_context", "Return a README excerpt, project tree, branch and working tree summary.",
 		func(in projectArgs) requestMeta { return requestMeta{alias: in.Project} }, (*snapshot).projectContext)
+	registerClio(s, server)
 	return server
 }
 

@@ -181,9 +181,16 @@ type requestMeta struct {
 func register[In any](s *service, server *mcp.Server, name, description string,
 	meta func(In) requestMeta, run func(*snapshot, context.Context, In) (result, error),
 ) {
+	registerAnnotated(s, server, name, description, meta, run,
+		&mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: new(false)})
+}
+
+func registerAnnotated[In any](s *service, server *mcp.Server, name, description string,
+	meta func(In) requestMeta, run func(*snapshot, context.Context, In) (result, error), annotations *mcp.ToolAnnotations,
+) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: name, Description: description,
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: new(false)},
+		Annotations: annotations,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (reply *mcp.CallToolResult, _ any, _ error) {
 		start := time.Now()
 		request := meta(in)

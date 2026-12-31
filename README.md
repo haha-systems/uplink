@@ -169,3 +169,48 @@ After changing the listening address, transport, audit path, or binary, restart 
 Run `make check` for formatting validation, linting, race-enabled tests, vet, and a clean executable build. Use `make lint` to apply formatting and rerun lint. Run `make ci-tools` to install the pinned check tools, `make vuln` to scan packages and the built binary, and `make fuzz` to exercise the fuzz targets. See the [release checklist](RELEASE.md) for distribution and security acceptance. Tests use synthetic temporary projects and repositories. The Git executable is used only to construct test fixtures.
 
 See [Security](SECURITY.md) for the trust boundary and limits, and [Benchmarks](BENCHMARKS.md) for measured results and the reproduction command.
+
+## Optional Clio chat
+
+Set these environment variables on the Uplink process that can reach your
+OpenAI-compatible model server. Replace the example IP, port and model ID.
+Use the exact ID from the server's GET /v1/models response.
+
+```sh
+export UPLINK_CLIO_BASE_URL='http://127.0.0.1:8000/v1'
+export UPLINK_CLIO_MODEL='your-loaded-model-id'
+export UPLINK_CLIO_SYSTEM='You are Clio, an independent research reviewer. Separate observations from predictions. Never claim experiments you did not run.'
+```
+
+The first two variables enable clio_chat. The system instruction is optional.
+Supply UPLINK_CLIO_API_KEY through the local service environment if required.
+Use HTTPS for sensitive data. Plain HTTP exposes prompts and tokens on the network.
+Only loopback or private IP literals are accepted. No redirects or environment proxies.
+
+Restart Uplink and refresh the MCP tool list. To disable chat, remove the base URL
+and restart. Every authorised Uplink client can use the model when enabled.
+The normal Uplink timeout applies. For long answers consider timeout_seconds = 90
+in the top-level config. This affects all tools. Use a smaller max_tokens if needed.
+
+Example clio_chat arguments for a follow-up:
+
+```json
+{
+  "message": "What would falsify that prediction?",
+  "history": [
+    {"question": "Which control would you add?", "answer": "A random permutation."}
+  ],
+  "max_tokens": 512
+}
+```
+
+Omit history for an independent review. Each call uses only the configured system
+instruction and the supplied text. Uplink keeps no conversation state, sends no
+tools or project files automatically and never executes model output. This API
+does not join an existing Desktop session. Treat replies as untrusted text.
+The normal audit log records timing and outcome without prompts or replies.
+The upstream server may have its own logs.
+
+Limits are eight history pairs, 64 KiB of encoded input, 4096 output tokens
+(default 512), 1 MiB of upstream JSON and the usual Uplink response budget.
+Read items[0].answer and check truncated before using the answer.

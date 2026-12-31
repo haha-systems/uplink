@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	charmlog "charm.land/log/v2"
 )
 
 type snapshot struct {
@@ -33,11 +35,14 @@ type activeCall struct {
 
 type service struct {
 	mu          sync.Mutex
+	patchMu     sync.Mutex
 	current     *snapshot
 	active      map[*activeCall]struct{}
+	tasks       *taskManager
 	configPath  string
 	auditPath   string
 	diagnostics io.Writer
+	logger      *charmlog.Logger
 	auditError  string
 	httpAuth    httpAuth
 	closed      bool
@@ -51,7 +56,8 @@ func newService(c config, name string) (*service, error) {
 
 	s := &service{
 		configPath: name, auditPath: auditFilename(c, name), httpAuth: auth,
-		active: make(map[*activeCall]struct{}), diagnostics: os.Stderr,
+		active: make(map[*activeCall]struct{}), tasks: newTaskManager(),
+		diagnostics: os.Stderr, logger: newRequestLogger(io.Discard),
 	}
 	if err := s.apply(c); err != nil {
 		return nil, err
@@ -60,11 +66,26 @@ func newService(c config, name string) (*service, error) {
 	return s, nil
 }
 
+func cloneTasks(in map[string]taskConfig) map[string]taskConfig {
+	if len(in) == 0 {
+		return nil
+	}
+
+	out := make(map[string]taskConfig, len(in))
+	for name, spec := range in {
+		spec.Command = slices.Clone(spec.Command)
+		out[name] = spec
+	}
+
+	return out
+}
+
 func buildSnapshot(c config, name, audit string, old *snapshot) (*snapshot, error) {
 	c.Exclude = slices.Clone(c.Exclude)
 	c.Projects = maps.Clone(c.Projects)
 	for alias, spec := range c.Projects {
 		spec.Exclude = slices.Clone(spec.Exclude)
+		spec.Tasks = cloneTasks(spec.Tasks)
 		c.Projects[alias] = spec
 	}
 
@@ -90,7 +111,16 @@ func buildSnapshot(c config, name, audit string, old *snapshot) (*snapshot, erro
 		}
 
 		slices.Sort(exclude)
-		next.projects[alias] = &project{name: alias, description: spec.Description, root: root, exclude: slices.Compact(exclude)}
+		next.projects[alias] = &project{
+			name:        alias,
+			description: spec.Description,
+			rootPath:    spec.Root,
+			root:        root,
+			exclude:     slices.Compact(exclude),
+			allowWrite:  spec.AllowWrite,
+			allowTasks:  spec.AllowTasks,
+			tasks:       cloneTasks(spec.Tasks),
+		}
 	}
 
 	return next, nil
@@ -167,6 +197,7 @@ func (s *service) apply(c config) error {
 	}
 
 	if old != nil {
+		s.tasks.cancelForReload(old, next)
 		old.retire()
 	}
 
@@ -188,9 +219,14 @@ func affected(call *activeCall, next *snapshot) bool {
 		}
 
 		q := next.projects[alias]
-		return q == nil || old.config.Projects[alias].Root != next.config.Projects[alias].Root ||
+		oldSpec := old.config.Projects[alias]
+		nextSpec := next.config.Projects[alias]
+		return q == nil || oldSpec.Root != nextSpec.Root ||
 			!slices.Equal(p.exclude, q.exclude) ||
-			(old.config.Projects[alias].AllowUnreachableGitHistory && !next.config.Projects[alias].AllowUnreachableGitHistory)
+			(oldSpec.AllowUnreachableGitHistory && !nextSpec.AllowUnreachableGitHistory) ||
+			(oldSpec.AllowWrite && !nextSpec.AllowWrite) ||
+			(oldSpec.AllowTasks && !nextSpec.AllowTasks) ||
+			(oldSpec.AllowTasks && !reflect.DeepEqual(oldSpec.Tasks, nextSpec.Tasks))
 	}
 	if call.alias != "" {
 		return changed(call.alias)
@@ -221,6 +257,13 @@ func (s *service) begin(ctx context.Context, alias string) (*activeCall, bool) {
 }
 
 func (s *service) finish(call *activeCall, name string, request requestMeta, outcome string, start time.Time) string {
+	alias, path, finalOutcome, failure := s.finishLocked(call, name, request, outcome, start)
+	s.logToolRequest(name, alias, path, finalOutcome, time.Since(start))
+
+	return failure
+}
+
+func (s *service) finishLocked(call *activeCall, name string, request requestMeta, outcome string, start time.Time) (string, string, string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer call.cancel()
@@ -235,21 +278,22 @@ func (s *service) finish(call *activeCall, name string, request requestMeta, out
 		outcome, failure = "cancelled", "request cancelled or timed out"
 	}
 
+	alias, path, _ := s.sanitizeRequestLocked(call.snapshot, request)
 	if err := s.recordLocked(call.snapshot, name, request, outcome, start); err != nil {
-		return "audit logging failed"
+		return alias, path, "audit_error", "audit logging failed"
 	}
 
 	// Logging may have taken enough time to hit the deadline.
 	if failure == "" && call.ctx.Err() != nil {
-		return "request cancelled or timed out"
+		return alias, path, "cancelled", "request cancelled or timed out"
 	}
 
-	return failure
+	return alias, path, outcome, failure
 }
 
 func (s *service) close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	alreadyClosed := s.closed
 	if !s.closed {
 		s.closed = true
 		for call := range s.active {
@@ -257,6 +301,12 @@ func (s *service) close() {
 		}
 
 		s.current.retire()
+	}
+
+	s.mu.Unlock()
+
+	if !alreadyClosed {
+		s.tasks.close()
 	}
 }
 

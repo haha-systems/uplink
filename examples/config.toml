@@ -7,6 +7,8 @@ max_response_bytes = 262144
 max_search_results = 100
 max_concurrent = 4
 timeout_seconds = 15
+task_timeout_seconds = 60
+task_max_output_bytes = 65536
 audit = true
 audit_path = "audit.jsonl"
 audit_max_bytes = 4194304
@@ -20,3 +22,13 @@ audit_max_bytes = 4194304
 
 # Opt in only when this project needs Git diff bases outside reachable history.
 # allow_unreachable_git_history = true
+
+# Enable file edits and predefined tasks independently (both default to false).
+# allow_write = true
+# allow_tasks = true
+#
+# [projects.example.tasks.test]
+# command = ["go", "test", "./..."]
+# description = "Run unit tests"
+# timeout_seconds = 30
+# max_output_bytes = 65536

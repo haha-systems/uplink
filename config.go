@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/pelletier/go-toml/v2"
@@ -21,34 +23,47 @@ import (
 
 const maxConfigBytes = 1 << 20
 
+type taskConfig struct {
+	Command        []string `toml:"command"`
+	Description    string   `toml:"description,omitempty"`
+	TimeoutSeconds int      `toml:"timeout_seconds,omitempty"`
+	MaxOutputBytes int      `toml:"max_output_bytes,omitempty"`
+}
+
 type projectConfig struct {
-	AllowUnreachableGitHistory bool     `toml:"allow_unreachable_git_history,omitempty"`
-	Root                       string   `toml:"root"`
-	Description                string   `toml:"description,omitempty"`
-	Exclude                    []string `toml:"exclude,omitempty"`
+	AllowUnreachableGitHistory bool                  `toml:"allow_unreachable_git_history,omitempty"`
+	AllowWrite                 bool                  `toml:"allow_write,omitempty"`
+	AllowTasks                 bool                  `toml:"allow_tasks,omitempty"`
+	Root                       string                `toml:"root"`
+	Description                string                `toml:"description,omitempty"`
+	Exclude                    []string              `toml:"exclude,omitempty"`
+	Tasks                      map[string]taskConfig `toml:"tasks,omitempty"`
 }
 
 type config struct {
-	Transport        string                   `toml:"transport"`
-	Listen           string                   `toml:"listen"`
-	Exclude          []string                 `toml:"exclude"`
-	RespectGitignore bool                     `toml:"respect_gitignore"`
-	MaxFileBytes     int64                    `toml:"max_file_bytes"`
-	MaxResponseBytes int                      `toml:"max_response_bytes"`
-	MaxSearchResults int                      `toml:"max_search_results"`
-	MaxConcurrent    int                      `toml:"max_concurrent"`
-	TimeoutSeconds   int                      `toml:"timeout_seconds"`
-	Audit            bool                     `toml:"audit"`
-	AuditMaxBytes    int64                    `toml:"audit_max_bytes"`
-	AuditPath        string                   `toml:"audit_path"`
-	Projects         map[string]projectConfig `toml:"projects"`
+	Transport          string                   `toml:"transport"`
+	Listen             string                   `toml:"listen"`
+	Exclude            []string                 `toml:"exclude"`
+	RespectGitignore   bool                     `toml:"respect_gitignore"`
+	MaxFileBytes       int64                    `toml:"max_file_bytes"`
+	MaxResponseBytes   int                      `toml:"max_response_bytes"`
+	MaxSearchResults   int                      `toml:"max_search_results"`
+	MaxConcurrent      int                      `toml:"max_concurrent"`
+	TimeoutSeconds     int                      `toml:"timeout_seconds"`
+	TaskTimeoutSeconds int                      `toml:"task_timeout_seconds"`
+	TaskMaxOutputBytes int                      `toml:"task_max_output_bytes"`
+	Audit              bool                     `toml:"audit"`
+	AuditMaxBytes      int64                    `toml:"audit_max_bytes"`
+	AuditPath          string                   `toml:"audit_path"`
+	Projects           map[string]projectConfig `toml:"projects"`
 }
 
 func defaults() config {
 	return config{
 		Transport: "http", Listen: "127.0.0.1:8765", RespectGitignore: true,
 		MaxFileBytes: 1 << 20, MaxResponseBytes: 256 << 10, MaxSearchResults: 100,
-		MaxConcurrent: 4, TimeoutSeconds: 15, Audit: true,
+		MaxConcurrent: 4, TimeoutSeconds: 15, TaskTimeoutSeconds: 60,
+		TaskMaxOutputBytes: 64 << 10, Audit: true,
 		AuditMaxBytes: 4 << 20, AuditPath: "audit.jsonl", Projects: map[string]projectConfig{},
 	}
 }
@@ -124,6 +139,14 @@ func (c config) validate() error {
 		return errors.New("invalid file, response, search, concurrency or timeout limit")
 	}
 
+	if c.TaskTimeoutSeconds < 1 || c.TaskTimeoutSeconds > 600 {
+		return errors.New("task_timeout_seconds must be between 1 and 600")
+	}
+
+	if c.TaskMaxOutputBytes < 256 || c.TaskMaxOutputBytes > 4<<20 {
+		return errors.New("task_max_output_bytes must be between 256 and 4194304")
+	}
+
 	if c.AuditMaxBytes < 4096 || c.AuditMaxBytes > 256<<20 {
 		return errors.New("audit_max_bytes must be between 4096 and 268435456")
 	}
@@ -153,6 +176,51 @@ func (c config) validate() error {
 
 		if err := validateGlobs(project.Exclude); err != nil {
 			return err
+		}
+
+		if err := validateTasks(alias, project.Tasks); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateTasks(alias string, tasks map[string]taskConfig) error {
+	if len(tasks) > 64 {
+		return fmt.Errorf("project %q defines more than 64 tasks", alias)
+	}
+
+	for name, task := range tasks {
+		if !aliasPattern.MatchString(name) {
+			return fmt.Errorf("project %q has an invalid task name %q", alias, name)
+		}
+
+		if len(task.Description) > 512 {
+			return fmt.Errorf("task %q in project %q has a description longer than 512 bytes", name, alias)
+		}
+
+		if len(task.Command) < 1 || len(task.Command) > 64 {
+			return fmt.Errorf("task %q in project %q must define between 1 and 64 command items", name, alias)
+		}
+
+		exe := task.Command[0]
+		if strings.TrimSpace(exe) == "" || len(exe) > 4096 || !utf8.ValidString(exe) || strings.IndexFunc(exe, unicode.IsControl) >= 0 {
+			return fmt.Errorf("task %q in project %q has an invalid executable", name, alias)
+		}
+
+		for _, arg := range task.Command {
+			if len(arg) > 4096 || !utf8.ValidString(arg) || strings.ContainsRune(arg, '\x00') {
+				return fmt.Errorf("task %q in project %q has an invalid command argument", name, alias)
+			}
+		}
+
+		if task.TimeoutSeconds != 0 && (task.TimeoutSeconds < 1 || task.TimeoutSeconds > 600) {
+			return fmt.Errorf("task %q in project %q timeout_seconds must be between 1 and 600", name, alias)
+		}
+
+		if task.MaxOutputBytes != 0 && (task.MaxOutputBytes < 256 || task.MaxOutputBytes > 4<<20) {
+			return fmt.Errorf("task %q in project %q max_output_bytes must be between 256 and 4194304", name, alias)
 		}
 	}
 

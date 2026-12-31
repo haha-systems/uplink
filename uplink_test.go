@@ -120,6 +120,7 @@ func expect(t *testing.T, value string, present, absent []string) {
 }
 
 func TestHTTPTools(t *testing.T) {
+	t.Setenv("UPLINK_CLIO_BASE_URL", "")
 	name, c, root := fixture(t)
 	s := startTestService(t, c, name)
 	mux := http.NewServeMux()
@@ -140,15 +141,17 @@ func TestHTTPTools(t *testing.T) {
 	var names []string
 	for _, tool := range list.Tools {
 		names = append(names, tool.Name)
-		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
-			t.Errorf("missing read-only hint for %s", tool.Name)
+		wantReadOnly := tool.Name != "apply_patch" && tool.Name != "run_task"
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != wantReadOnly {
+			t.Errorf("unexpected read-only hint for %s: %+v", tool.Name, tool.Annotations)
 		}
 	}
 
 	slices.Sort(names)
 	if want := []string{
-		"find_files", "get_project_context", "git_diff", "git_log", "git_status",
-		"list_directory", "list_projects", "read_file", "search",
+		"apply_patch", "find_files", "get_project_context", "get_task_result",
+		"git_diff", "git_log", "git_status", "list_directory",
+		"list_projects", "read_file", "run_task", "search",
 	}; !slices.Equal(names, want) {
 		t.Fatal(names)
 	}
@@ -163,7 +166,7 @@ func TestHTTPTools(t *testing.T) {
 		{"find_files", map[string]any{"pattern": "allocator.go"}, []string{"alpha", "beta", "src/allocator.go"}, []string{"ignored"}},
 		{"find_files", map[string]any{"pattern": "**/*.go", "limit": 1}, []string{"next_offset", "alpha"}, []string{"beta"}},
 		{"find_files", map[string]any{"pattern": "**/*.go", "limit": 1, "offset": 1}, []string{"beta"}, []string{"alpha"}},
-		{"read_file", map[string]any{"project": "alpha", "path": "src/allocator.go", "start_line": 2, "end_line": 2}, []string{`"number":2`, "needle two", "total_lines"}, []string{"first", "third"}},
+		{"read_file", map[string]any{"project": "alpha", "path": "src/allocator.go", "start_line": 2, "end_line": 2}, []string{`"number":2`, "needle two", "total_lines", "content_hash"}, []string{"first", "third"}},
 		{"search", map[string]any{"query": "needle"}, []string{"needle two", "needle beta", "needle kept"}, []string{"TOPSECRET", "ignored", "OUTSIDE"}},
 		{"search", map[string]any{"query": "^needle b", "regex": true, "glob": "*.go"}, []string{"needle beta"}, []string{"needle two"}},
 		{"get_project_context", map[string]any{"project": "alpha"}, []string{"# Alpha", "src/allocator.go"}, []string{"TOPSECRET", ".ENV", "private.pem"}},
@@ -461,7 +464,7 @@ func TestCLIAndStdio(t *testing.T) {
 
 func TestStdioProcess(t *testing.T) {
 	if name := os.Getenv("UPLINK_TEST_STDIO_CONFIG"); name != "" {
-		if err := serveCommand(t.Context(), name, []string{"--transport", "stdio"}, os.Stderr); err != nil {
+		if err := serveCommand(t.Context(), name, []string{"--transport", "stdio"}, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

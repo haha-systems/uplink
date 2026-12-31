@@ -94,7 +94,7 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	case "project":
 		return projectCommand(name, args[1:], out)
 	case "serve":
-		return serveCommand(ctx, name, args[1:], diagnostics)
+		return serveCommand(ctx, name, args[1:], out, diagnostics)
 	case "doctor":
 		if len(args) == 1 {
 			return doctor(name, out)
@@ -220,7 +220,7 @@ func doctor(name string, out io.Writer) error {
 	return nil
 }
 
-func serveCommand(ctx context.Context, name string, args []string, diagnostics io.Writer) error {
+func serveCommand(ctx context.Context, name string, args []string, out, diagnostics io.Writer) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	transport := flags.String("transport", "", "Override the configured transport")
@@ -259,6 +259,12 @@ func serveCommand(ctx context.Context, name string, args []string, diagnostics i
 	}
 	defer s.close()
 	s.diagnostics = diagnostics
+	logOut := out
+	if c.Transport == "stdio" {
+		logOut = diagnostics
+	}
+
+	s.logger = newRequestLogger(logOut)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	watchDone := make(chan struct{})
 	go func() {
@@ -278,10 +284,10 @@ func serveCommand(ctx context.Context, name string, args []string, diagnostics i
 		return err
 	}
 
-	return serveHTTP(ctx, s, diagnostics)
+	return serveHTTP(ctx, s)
 }
 
-func serveHTTP(ctx context.Context, s *service, diagnostics io.Writer) error {
+func serveHTTP(ctx context.Context, s *service) error {
 	s.mu.Lock()
 	c := s.current.config
 	s.mu.Unlock()
@@ -317,12 +323,18 @@ func serveHTTP(ctx context.Context, s *service, diagnostics io.Writer) error {
 		}
 	}()
 	if !s.httpAuth.enabled {
-		fmt.Fprintln(diagnostics, noHTTPAuthWarning)
+		s.logger.Warn(noHTTPAuthWarning)
 	}
 
-	fmt.Fprintf(diagnostics, "uplink is listening at http://%s/mcp\n", address)
+	authMode := "open"
+	if s.httpAuth.enabled {
+		authMode = "bearer"
+	}
+
+	s.logger.Info("ready ♡", "url", "http://"+address+"/mcp", "projects", len(c.Projects), "auth", authMode)
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
+		s.logger.Info("bye ♡")
 		return nil
 	}
 

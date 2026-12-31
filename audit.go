@@ -150,8 +150,44 @@ func writeAudit(file *os.File, data []byte, originalSize int64) error {
 
 func (s *service) record(tool string, request requestMeta, outcome string, start time.Time) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.recordLocked(nil, tool, request, outcome, start)
+	alias, path, _ := s.sanitizeRequestLocked(nil, request)
+	err := s.recordLocked(nil, tool, request, outcome, start)
+	s.mu.Unlock()
+
+	logOutcome := outcome
+	if err != nil {
+		logOutcome = "audit_error"
+	}
+
+	s.logToolRequest(tool, alias, path, logOutcome, time.Since(start))
+
+	return err
+}
+
+func (s *service) sanitizeRequestLocked(initial *snapshot, request requestMeta) (string, string, string) {
+	current := s.current
+	alias, path, task := current.auditFields(request)
+	if initial != nil {
+		oldAlias, oldPath, oldTask := initial.auditFields(request)
+		if oldAlias == "[unknown]" {
+			alias = oldAlias
+		}
+
+		if oldPath == "[redacted]" {
+			path = oldPath
+		}
+
+		if oldTask == "[unknown]" {
+			task = oldTask
+		}
+	}
+
+	// Bound the record even for paths containing characters escaped by JSON.
+	if len(path) > 512 {
+		path = "[path exceeds audit length limit]"
+	}
+
+	return alias, path, task
 }
 
 func (s *service) recordLocked(initial *snapshot, tool string, request requestMeta, outcome string, start time.Time) error {
@@ -161,28 +197,17 @@ func (s *service) recordLocked(initial *snapshot, tool string, request requestMe
 		return nil
 	}
 
-	alias, path := current.auditFields(request)
-	if initial != nil {
-		oldAlias, oldPath := initial.auditFields(request)
-		if oldAlias == "[unknown]" {
-			alias = oldAlias
-		}
-
-		if oldPath == "[redacted]" {
-			path = oldPath
-		}
-	}
-
-	// Bound the record even for paths containing characters escaped by JSON.
-	if len(path) > 512 {
-		path = "[path exceeds audit length limit]"
-	}
-
-	data, err := json.Marshal(map[string]any{
+	alias, path, task := s.sanitizeRequestLocked(initial, request)
+	record := map[string]any{
 		"time": time.Now().UTC(), "level": "INFO", "msg": "tool call",
 		"tool": tool, "project": alias, "path": path, "outcome": outcome,
 		"duration_ms": time.Since(start).Milliseconds(),
-	})
+	}
+	if task != "" {
+		record["task"] = task
+	}
+
+	data, err := json.Marshal(record)
 	if err == nil {
 		err = appendAudit(s.auditPath, current.config.AuditMaxBytes, append(data, '\n'))
 	}

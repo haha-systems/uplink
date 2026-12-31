@@ -29,6 +29,25 @@ func TestClioChat(t *testing.T) {
 	t.Setenv("UPLINK_CLIO_API_KEY", "privatekey")
 	name, c, _ := fixture(t)
 	client := memoryClient(t, startTestService(t, c, name))
+	list, err := client.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, tool := range list.Tools {
+		names[tool.Name] = true
+		if tool.Name == "clio_chat" {
+			a := tool.Annotations
+			if a == nil || a.ReadOnlyHint || a.IdempotentHint || a.OpenWorldHint == nil || !*a.OpenWorldHint {
+				t.Fatal("unexpected Clio tool annotations")
+			}
+		}
+	}
+	for _, name := range []string{"apply_patch", "run_task", "get_task_result", "clio_chat"} {
+		if !names[name] {
+			t.Fatalf("missing tool %s", name)
+		}
+	}
 	out, failed := call(t, client, "clio_chat", map[string]any{"message": "privateprompt", "max_tokens": 300, "history": []clioTurn{{"previous", "first answer"}}})
 	if failed {
 		t.Fatal(out)

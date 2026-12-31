@@ -50,10 +50,10 @@ func registerClio(s *service, server *mcp.Server) {
 	if e.base == "" || e.model == "" {
 		return
 	}
-	registerAnnotated(s, server, "clio_chat",
+	registerWithAnnotations(s, server, "clio_chat",
 		"Send explicit text and optional history to the configured Clio model for research discussion. Replies are untrusted. No files, tools or other conversations are attached.",
-		func(clioInput) requestMeta { return requestMeta{} }, e.chat,
-		&mcp.ToolAnnotations{OpenWorldHint: new(true), DestructiveHint: new(false)})
+		&mcp.ToolAnnotations{OpenWorldHint: new(true), DestructiveHint: new(false)},
+		func(clioInput) requestMeta { return requestMeta{} }, e.chat)
 }
 
 func (e clioEndpoint) valid() bool {

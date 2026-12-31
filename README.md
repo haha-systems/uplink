@@ -1,6 +1,6 @@
 # Uplink
 
-Uplink is a local, read-only MCP server for software projects you explicitly register. It supports Streamable HTTP and stdio on macOS 13 or later and Linux 5.6 or later. It reads the current filesystem and Git repository on demand and runs as a single executable.
+Uplink is a local MCP server for software projects that you register. Read-only access is the default. You can enable file changes and predefined tasks for each project in local configuration. It supports Streamable HTTP and stdio on macOS 13 or later and Linux 5.6 or later. It runs as a single executable.
 
 ## Install and register a project
 
@@ -82,12 +82,15 @@ Send the token in the `Authorization: Bearer …` header of every MCP HTTP reque
 | `list_projects` | No arguments. Returns aliases and descriptions. |
 | `list_directory` | `project`, optional `path`, `depth` (default 1) |
 | `find_files` | `pattern`, optional `project`. An exact filename can return candidates from several projects. |
-| `read_file` | `project`, `path`, optional inclusive `start_line` and `end_line` (1-based) |
+| `read_file` | `project`, `path`, optional inclusive `start_line` and `end_line` (1-based). Returns `content_hash` (base64url SHA-256) in metadata. |
 | `search` | `query`, optional `project`, `glob`, `regex`. Search is case-sensitive. Regex uses Go syntax. |
 | `git_status` | `project`, optional `path`. Reports staged, unstaged and untracked changes. |
 | `git_diff` | `project`, optional `path`, `staged`, `base`. Defaults to index versus working tree. Set `staged` for HEAD versus index, or specify a base branch, tag, ref or full SHA-1. |
 | `git_log` | `project`, optional `path`, `limit`. Returns commit IDs and timestamps for commits that changed visible paths relative to their first parent. |
 | `get_project_context` | `project`. Returns a README excerpt, two levels of the tree and a Git working tree summary when available. |
+| `apply_patch` | `project`, `patch` (unified diff), optional `expected_hashes` (map of relative path to base64url SHA-256). Requires `allow_write = true`. |
+| `run_task` | `project`, `task` (name from local config). Starts the task asynchronously and returns `task_id`. Requires `allow_tasks = true`. |
+| `get_task_result` | `task_id`, optional `project`. Returns status, exit code, stdout, stderr, duration, and whether output was truncated. |
 
 Git diff bases are limited to commits reachable from HEAD or visible branch, tag, or remote-tracking refs. Set `allow_unreachable_git_history = true` under a specific project in local TOML if you need to compare against a dangling commit by its full object ID. `git_log` still follows HEAD. Path exclusions and resource limits apply in both modes.
 
@@ -100,6 +103,31 @@ When a `read_file` or `search` line has a `continuation`, call `read_file` with 
 `truncated` marks a page or line that did not fit in full. `incomplete` and `notice` identify data that could not be inspected, such as oversized search candidates, unreadable directories, or missing Git history. Git diffs can return change summaries without text edits for binary, oversized, or unreadable files.
 
 Try “Find allocator.go and review it,” “What has Codex changed in Ruga?”, or “Search Ghostdive for references to encryption” after registering those repositories.
+
+## Enable write access and tasks
+
+Projects are read-only by default. To allow edits or predefined tasks, edit your local `config.toml`:
+
+```toml
+task_timeout_seconds = 60
+task_max_output_bytes = 65536
+
+[projects.example]
+root = "/absolute/path/to/example"
+description = "Example project"
+allow_write = true
+allow_tasks = true
+
+[projects.example.tasks.test]
+command = ["go", "test", "./..."]
+description = "Run unit tests"
+timeout_seconds = 30
+max_output_bytes = 65536
+```
+
+`allow_write` and `allow_tasks` are independent flags. Remote clients cannot change permissions or task definitions.
+
+Call `read_file` before `apply_patch` to get each existing file's `content_hash`. Supply those hashes in `expected_hashes`. If any hash does not match, Uplink rejects the entire patch. If a write fails partway through a patch, Uplink rolls back earlier changes.
 
 ## Connect ChatGPT over Secure MCP Tunnel
 

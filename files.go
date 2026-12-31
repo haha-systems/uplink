@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"io"
 	"io/fs"
@@ -37,8 +39,17 @@ const (
 type project struct {
 	name        string
 	description string
+	rootPath    string
 	root        *os.File
 	exclude     []string
+	allowWrite  bool
+	allowTasks  bool
+	tasks       map[string]taskConfig
+}
+
+func contentHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func validPath(name string) bool {

@@ -36,6 +36,14 @@ Uplink uses go-git for reference and pack-index decoding, pack entry scanning, b
 
 Search runs in Go on bounded, validated text read through the project descriptor. Directory cursors resume enumeration by path order and confer no access to a path. Line continuations recheck the project and exclusion rules and verify the line's content hash before returning more bytes.
 
+## Write access and tasks
+
+Projects are read-only by default. File edits and task execution are controlled by two independent per-project flags in the local configuration file: `allow_write` and `allow_tasks`. Remote clients cannot modify permissions or task definitions.
+
+`apply_patch` validates all paths and expected SHA-256 content hashes before making changes. It resolves every path relative to the pinned project directory descriptor and refuses symbolic links, special files, hard-linked files, traversal segments, and excluded paths. If a write fails after earlier steps succeed, Uplink rolls back the applied changes.
+
+`run_task` executes only predefined command arrays from the local configuration. It does not invoke a shell and does not accept arbitrary commands or arguments from clients. Each task runs in its own process group with a timeout and a bounded output budget. Uplink removes HTTP bearer token environment variables from task environments. `get_task_result` returns results only for tasks that belong to currently authorized projects with `allow_tasks = true`. Revoking `allow_write`, revoking `allow_tasks`, removing a project, or changing a task definition cancels affected active operations.
+
 ## Limits and audit
 
 Defaults are 1 MiB per readable file, 256 KiB per tool response, 100 items per page, four active tool requests and a 15-second deadline. The server also limits HTTP body size, traversal depth, per-directory entries, Git paths and history traversal. Deadlines are checked during traversal and I/O, but the kernel can delay returning a filesystem call. Repository data is parsed locally, so keep the binary and its dependencies updated.

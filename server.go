@@ -73,10 +73,15 @@ func (s *snapshot) page(offset, limit int, metadata any) *page {
 		limit = s.config.MaxSearchResults
 	}
 
-	meta, _ := json.Marshal(metadata)
+	metaCost := 0
+	if metadata != nil {
+		meta, _ := json.Marshal(metadata)
+		metaCost = dualWireCost(meta) + 26
+	}
+
 	return &page{
 		result: result{Items: []json.RawMessage{}, Metadata: metadata},
-		skip:   offset, limit: limit, remaining: (s.config.MaxResponseBytes-384)/2 - wireCost(meta),
+		skip:   offset, limit: limit, remaining: s.config.MaxResponseBytes - 300 - metaCost,
 	}
 }
 
@@ -87,7 +92,7 @@ func (p *page) add(value any) bool {
 	}
 
 	raw, err := json.Marshal(value)
-	if err != nil || len(p.Items) >= p.limit || wireCost(raw) > p.remaining {
+	if err != nil || len(p.Items) >= p.limit || dualWireCost(raw) > p.remaining {
 		return p.omit()
 	}
 
@@ -109,7 +114,7 @@ func (p *page) unavailableEntry() {
 }
 
 func (p *page) addRaw(raw []byte) bool {
-	p.remaining -= wireCost(raw) + 1
+	p.remaining -= dualWireCost(raw) + 2
 	p.Items = append(p.Items, raw)
 	p.seen++
 	return true
@@ -117,8 +122,7 @@ func (p *page) addRaw(raw []byte) bool {
 
 func (p *page) omit() bool {
 	if len(p.Items) == 0 {
-		p.Items = append(p.Items, json.RawMessage(`{"omitted":"item exceeds byte budget"}`))
-		p.seen++
+		p.addRaw(json.RawMessage(`{"omitted":"item exceeds byte budget"}`))
 		p.markIncomplete("An item exceeds the response byte budget.")
 	}
 
@@ -132,16 +136,22 @@ func (p *page) full() bool {
 }
 
 func (p *page) markIncomplete(notice string) {
-	p.Incomplete = true
-	if p.Notice == "" {
+	if !p.Incomplete {
+		p.Incomplete = true
+		p.remaining -= 38
+	}
+
+	if p.Notice == "" && notice != "" {
 		p.Notice = notice
+		raw, _ := json.Marshal(notice)
+		p.remaining -= dualWireCost(raw) + 22
 	}
 }
 
-func wireCost(raw []byte) int {
-	// json.Marshal produces compact, HTML-escaped JSON. Quoting that JSON
-	// as MCP text adds two delimiters and escapes its quotes and backslashes.
-	size := len(raw) + 2
+func dualWireCost(raw []byte) int {
+	// StructuredContent holds raw JSON and Content holds the same JSON quoted
+	// as MCP text. Quoting escapes quotes and backslashes.
+	size := 2 * len(raw)
 	for _, b := range raw {
 		if b == '"' || b == '\\' {
 			size++
@@ -157,6 +167,19 @@ func (p *page) finish(err error) (result, error) {
 	case errors.Is(err, errScan):
 		p.Truncated = true
 		p.markIncomplete("Directory exceeds the scan limit.")
+		for p.remaining < 0 && len(p.Items) > 0 {
+			last := p.Items[len(p.Items)-1]
+			p.Items = p.Items[:len(p.Items)-1]
+			p.remaining += dualWireCost(last) + 2
+			p.seen--
+			p.Truncated = true
+			p.NextOffset = new(p.seen)
+			p.lastEntry = ""
+		}
+
+		if len(p.Items) == 0 {
+			p.NextOffset = nil
+		}
 
 	default:
 		return result{}, err
@@ -164,7 +187,7 @@ func (p *page) finish(err error) (result, error) {
 
 	if p.NextOffset != nil && p.lastEntry != "" {
 		raw, _ := json.Marshal(p.lastEntry)
-		if wireCost(raw)+32 <= p.remaining {
+		if dualWireCost(raw)+40 <= p.remaining {
 			p.NextCursor = p.lastEntry
 		}
 	}
@@ -176,14 +199,24 @@ type requestMeta struct {
 	alias  string
 	path   string
 	offset int
+	task   string
 }
 
 func register[In any](s *service, server *mcp.Server, name, description string,
 	meta func(In) requestMeta, run func(*snapshot, context.Context, In) (result, error),
 ) {
+	registerWithAnnotations(s, server, name, description,
+		&mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: new(false)},
+		meta, run)
+}
+
+func registerWithAnnotations[In any](s *service, server *mcp.Server, name, description string,
+	annotations *mcp.ToolAnnotations,
+	meta func(In) requestMeta, run func(*snapshot, context.Context, In) (result, error),
+) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: name, Description: description,
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: new(false)},
+		Annotations: annotations,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (reply *mcp.CallToolResult, _ any, _ error) {
 		start := time.Now()
 		request := meta(in)
@@ -237,7 +270,7 @@ func register[In any](s *service, server *mcp.Server, name, description string,
 	})
 }
 
-func (s *snapshot) auditFields(request requestMeta) (string, string) {
+func (s *snapshot) auditFields(request requestMeta) (string, string, string) {
 	alias := request.alias
 	p := s.projects[alias]
 	if p == nil && alias != "" {
@@ -249,7 +282,16 @@ func (s *snapshot) auditFields(request requestMeta) (string, string) {
 		name = "[redacted]"
 	}
 
-	return alias, name
+	task := request.task
+	if task != "" {
+		if p == nil {
+			task = "[unknown]"
+		} else if _, ok := p.tasks[task]; !ok {
+			task = "[unknown]"
+		}
+	}
+
+	return alias, name, task
 }
 
 func toolError(message string, err error) *mcp.CallToolResult {
@@ -271,19 +313,29 @@ func (s *service) httpHandler(address string) http.Handler {
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	gate := make(chan struct{}, 64)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		var rpcMethod, reason string
+		defer func() {
+			s.logHTTPRequest(r.Method, r.URL.Path, rec.status, rpcMethod, reason, time.Since(start))
+		}()
+
 		if r.URL.Path != "/mcp" {
-			http.NotFound(w, r)
+			reason = "not found"
+			http.NotFound(rec, r)
 			return
 		}
 
 		if !validHTTPHost(r.Host, address) || len(r.Header.Values("Origin")) != 0 {
-			http.Error(w, "forbidden host or origin", http.StatusForbidden)
+			reason = "forbidden"
+			http.Error(rec, "forbidden host or origin", http.StatusForbidden)
 			return
 		}
 
 		if !s.httpAuth.permits(r.Header) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			reason = "unauthorized"
+			rec.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(rec, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -293,24 +345,27 @@ func (s *service) httpHandler(address string) http.Handler {
 		case gate <- struct{}{}:
 			defer func() { <-gate }()
 		default:
-			http.Error(w, "server busy", http.StatusServiceUnavailable)
+			reason = "busy"
+			http.Error(rec, "server busy", http.StatusServiceUnavailable)
 			return
 		}
 
 		if r.Method == http.MethodPost {
-			body := http.MaxBytesReader(w, r.Body, 64<<10)
+			body := http.MaxBytesReader(rec, r.Body, 64<<10)
 			payload, err := io.ReadAll(body)
 			_ = body.Close()
 			if err != nil {
-				http.Error(w, "request body exceeds limit or cannot be read", http.StatusRequestEntityTooLarge)
+				reason = "body too large"
+				http.Error(rec, "request body exceeds limit or cannot be read", http.StatusRequestEntityTooLarge)
 				return
 			}
 
+			rpcMethod = extractRPCMethod(payload)
 			r.Body = io.NopCloser(bytes.NewReader(payload))
 		}
 
 		r.Trailer.Del("Authorization")
-		mcpHTTP.ServeHTTP(w, r)
+		mcpHTTP.ServeHTTP(rec, r)
 	})
 }
 

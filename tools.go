@@ -129,6 +129,7 @@ func (s *service) server() *mcp.Server {
 		func(snap *snapshot, ctx context.Context, in taskResultArgs) (result, error) {
 			return s.getTaskResult(snap, ctx, in)
 		})
+	registerClio(s, server)
 	return server
 }
 

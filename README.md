@@ -90,6 +90,7 @@ Send the token in the `Authorization: Bearer …` header of every MCP HTTP reque
 | `get_project_context` | `project`. Returns a README excerpt, two levels of the tree and a Git working tree summary when available. |
 | `apply_patch` | `project`, `patch` (unified diff), optional `expected_hashes` (map of relative path to base64url SHA-256). Requires `allow_write = true`. |
 | `run_task` | `project`, `task` (name from local config). Starts the task asynchronously and returns `task_id`. Requires `allow_tasks = true`. |
+| `clio_chat` | Optional [Clio chat](#optional-clio-chat) with `message`, optional `history` and `max_tokens`. |
 | `get_task_result` | `task_id`, optional `project`. Returns status, exit code, stdout, stderr, duration, and whether output was truncated. |
 
 Git diff bases are limited to commits reachable from HEAD or visible branch, tag, or remote-tracking refs. Set `allow_unreachable_git_history = true` under a specific project in local TOML if you need to compare against a dangling commit by its full object ID. `git_log` still follows HEAD. Path exclusions and resource limits apply in both modes.
@@ -128,6 +129,51 @@ max_output_bytes = 65536
 `allow_write` and `allow_tasks` are independent flags. Remote clients cannot change permissions or task definitions.
 
 Call `read_file` before `apply_patch` to get each existing file's `content_hash`. Supply those hashes in `expected_hashes`. If any hash does not match, Uplink rejects the entire patch. If a write fails partway through a patch, Uplink rolls back earlier changes.
+
+## Optional Clio chat
+
+Set these environment variables on the Uplink process that can reach your
+OpenAI-compatible model server. Replace the example IP, port and model ID.
+Use the exact ID from the server's GET /v1/models response.
+
+```sh
+export UPLINK_CLIO_BASE_URL='http://127.0.0.1:8000/v1'
+export UPLINK_CLIO_MODEL='your-loaded-model-id'
+export UPLINK_CLIO_SYSTEM='You are Clio, an independent research reviewer. Separate observations from predictions. Never claim experiments you did not run.'
+```
+
+The first two variables enable clio_chat. The system instruction is optional.
+Supply UPLINK_CLIO_API_KEY through the local service environment if required.
+Use HTTPS for sensitive data. Plain HTTP exposes prompts and tokens on the network.
+Only loopback or private IP literals are accepted. No redirects or environment proxies.
+
+Restart Uplink and refresh the MCP tool list. To disable chat, remove the base URL
+and restart. Every authorised Uplink client can use the model when enabled.
+The normal Uplink timeout applies. For long answers consider timeout_seconds = 90
+in the top-level config. This affects all tools. Use a smaller max_tokens if needed.
+
+Example clio_chat arguments for a follow-up:
+
+```json
+{
+  "message": "What would falsify that prediction?",
+  "history": [
+    {"question": "Which control would you add?", "answer": "A random permutation."}
+  ],
+  "max_tokens": 512
+}
+```
+
+Omit history for an independent review. Each call uses only the configured system
+instruction and the supplied text. Uplink keeps no conversation state, sends no
+tools or project files automatically and never executes model output. This API
+does not join an existing Desktop session. Treat replies as untrusted text.
+The normal audit log records timing and outcome without prompts or replies.
+The upstream server may have its own logs.
+
+Limits are eight history pairs, 64 KiB of encoded input, 4096 output tokens
+(default 512), 1 MiB of upstream JSON and the usual Uplink response budget.
+Read items[0].answer and check truncated before using the answer.
 
 ## Connect ChatGPT over Secure MCP Tunnel
 

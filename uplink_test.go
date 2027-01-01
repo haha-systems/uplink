@@ -120,6 +120,7 @@ func expect(t *testing.T, value string, present, absent []string) {
 }
 
 func TestHTTPTools(t *testing.T) {
+	t.Setenv("UPLINK_CLIO_BASE_URL", "")
 	name, c, root := fixture(t)
 	s := startTestService(t, c, name)
 	mux := http.NewServeMux()
